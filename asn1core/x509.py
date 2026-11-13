@@ -1,6 +1,6 @@
 """Certificate structure: the parts a verifier asks for, as the octets that arrived.
 
-RFC 5280 §4.1.3.2 verifies a CA signature over the DER encoding of `tbsCertificate`, and a log
+RFC 5280 §4.1.1.3 verifies a CA signature over the DER encoding of `tbsCertificate`, and a log
 that pins a key pins the encoding of its `SubjectPublicKeyInfo`. Both need the codec to hand
 back the bytes it parsed rather than an equivalent it produced - invariant I3 in
 `certledger/TRUST-MODEL.md` - and this module is where that invariant becomes usable.
@@ -29,7 +29,7 @@ from dataclasses import dataclass
 
 from .errors import CertificateError
 from .name import Name, parse_name
-from .node import Node, decode
+from .node import Defect, Node, decode, iter_defects
 from .tag import Tag, TagClass
 from .time import UTC_TIME_CEILING_YEAR, UTC_TIME_FLOOR_YEAR, check_generalized_time, check_utc_time
 
@@ -89,6 +89,7 @@ class CertificateParts:
     issuer: bytes
     subject: bytes
     version: int | None
+    defects: tuple[Defect, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -109,10 +110,11 @@ class SignedDocument:
     signature_algorithm: bytes
     signature_value: bytes
     tbs: Node
+    defects: tuple[Defect, ...] = ()
 
 
 def signed_document_parts(
-    buffer: bytes, *, der: bool = True, label: str = "document"
+    buffer: bytes, *, der: bool = True, label: str = "document", lenient_values: bool = False
 ) -> SignedDocument:
     """Split any X.509 signed document into the signed region, the algorithm, and the signature.
 
@@ -124,7 +126,7 @@ def signed_document_parts(
     Raises:
         CertificateError: the outer shape is wrong, or trailing bytes follow the document.
     """
-    node, end = decode(buffer, der=der)
+    node, end = decode(buffer, der=der, lenient_values=lenient_values)
     if end != len(buffer):
         raise CertificateError(
             f"{len(buffer) - end} byte(s) follow the {label}; a document is one object"
@@ -155,16 +157,23 @@ def signed_document_parts(
         signature_algorithm=algorithm.raw,
         signature_value=content[1:],
         tbs=tbs,
+        defects=iter_defects(node),
     )
 
 
-def certificate_parts(buffer: bytes, *, der: bool = True) -> CertificateParts:
+def certificate_parts(
+    buffer: bytes, *, der: bool = True, lenient_values: bool = False
+) -> CertificateParts:
     """Split a certificate into the four things consumers key and verify on.
 
     ``der=True`` is the default and the safe one: a verifier handed a BER spelling is being
     handed bytes no CA ever signed. With ``der=False`` the framing is still enforced and every
     returned slice is still the original octets, so the same key comes out either way - which is
     what makes the tolerant path usable for inventory rather than for trust.
+
+    ``lenient_values=True`` is the middle road for reading certificates that were issued: DER spelling
+    rules are still enforced, but a value outside its type's alphabet (a ``&`` in a PrintableString)
+    is kept and listed in ``defects`` rather than refused. Check ``defects`` before trusting a name.
 
     Raises:
         CertificateError: not the documented structure - the wrong shape, a version RFC 5280
@@ -173,7 +182,9 @@ def certificate_parts(buffer: bytes, *, der: bool = True) -> CertificateParts:
         TruncatedError, DecodeError: from the codec, for framing and encoding faults.
         DerViolation: legal BER presented on the DER path.
     """
-    document = signed_document_parts(buffer, der=der, label="certificate")
+    document = signed_document_parts(
+        buffer, der=der, label="certificate", lenient_values=lenient_values
+    )
 
     fields = list(document.tbs.children)
     version: int | None = None
@@ -199,6 +210,7 @@ def certificate_parts(buffer: bytes, *, der: bool = True) -> CertificateParts:
         issuer=fields[2].raw,
         subject=fields[4].raw,
         version=version,
+        defects=document.defects,
     )
 
 
@@ -218,29 +230,33 @@ def _read_version(slot: Node) -> int:
     return value
 
 
-def tbs_certificate(buffer: bytes, *, der: bool = True) -> bytes:
+def tbs_certificate(buffer: bytes, *, der: bool = True, lenient_values: bool = False) -> bytes:
     """The stored `tbsCertificate` TLV - the bytes a CA signature is made over."""
-    return certificate_parts(buffer, der=der).tbs_certificate
+    return certificate_parts(buffer, der=der, lenient_values=lenient_values).tbs_certificate
 
 
-def subject_public_key_info(buffer: bytes, *, der: bool = True) -> bytes:
+def subject_public_key_info(
+    buffer: bytes, *, der: bool = True, lenient_values: bool = False
+) -> bytes:
     """The stored `SubjectPublicKeyInfo` TLV, which is what a pin is computed from."""
-    return certificate_parts(buffer, der=der).subject_public_key_info
+    return certificate_parts(buffer, der=der, lenient_values=lenient_values).subject_public_key_info
 
 
-def signature_algorithm(buffer: bytes, *, der: bool = True) -> bytes:
+def signature_algorithm(buffer: bytes, *, der: bool = True, lenient_values: bool = False) -> bytes:
     """The stored outer `AlgorithmIdentifier` TLV, the third input to a signature check."""
-    return certificate_parts(buffer, der=der).signature_algorithm
+    return certificate_parts(buffer, der=der, lenient_values=lenient_values).signature_algorithm
 
 
-def spki_sha256(buffer: bytes, *, der: bool = True) -> str:
+def spki_sha256(buffer: bytes, *, der: bool = True, lenient_values: bool = False) -> str:
     """Lowercase hex SHA-256 of the stored SPKI: an identifier, not a verification.
 
     This is the fingerprint `certledger` keys observations on. It is deliberately taken over the
     stored bytes: hashing a re-encoding gives a different value for any input that is not
     canonical, and one key occupying two pins is the bug this package exists to prevent.
     """
-    return hashlib.sha256(subject_public_key_info(buffer, der=der)).hexdigest()
+    return hashlib.sha256(
+        subject_public_key_info(buffer, der=der, lenient_values=lenient_values)
+    ).hexdigest()
 
 
 @dataclass(frozen=True, slots=True)
@@ -325,18 +341,20 @@ def _time_of(node: Node) -> datetime.datetime:
     raise CertificateError(f"Validity holds a UTCTime or GeneralizedTime, found tag {node.tag!r}")
 
 
-def issuer(buffer: bytes, *, der: bool = True) -> Name:
+def issuer(buffer: bytes, *, der: bool = True, lenient_values: bool = False) -> Name:
     """The issuer DN, as structure rather than as a byte slice."""
-    return _name_of(certificate_parts(buffer, der=der).issuer, der=der)
+    parts = certificate_parts(buffer, der=der, lenient_values=lenient_values)
+    return _name_of(parts.issuer, der=der, lenient_values=lenient_values)
 
 
-def subject(buffer: bytes, *, der: bool = True) -> Name:
+def subject(buffer: bytes, *, der: bool = True, lenient_values: bool = False) -> Name:
     """The subject DN."""
-    return _name_of(certificate_parts(buffer, der=der).subject, der=der)
+    parts = certificate_parts(buffer, der=der, lenient_values=lenient_values)
+    return _name_of(parts.subject, der=der, lenient_values=lenient_values)
 
 
-def _name_of(raw: bytes, *, der: bool) -> Name:
-    node, end = decode(raw, der=der)
+def _name_of(raw: bytes, *, der: bool, lenient_values: bool = False) -> Name:
+    node, end = decode(raw, der=der, lenient_values=lenient_values)
     if end != len(raw):
         raise CertificateError(f"{len(raw) - end} byte(s) follow a Name; a Name is one object")
     return parse_name(node)

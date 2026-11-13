@@ -2,7 +2,7 @@
 
 This module owns the one property that makes the package worth having. ``Node.raw`` holds the
 exact TLV bytes that were parsed, so a signature can be verified over the bytes it was made
-over, which is what RFC 5280 section 4.1.3.2 requires of a TBSCertificate and what snmpy's
+over, which is what RFC 5280 section 4.1.1.3 requires of a TBSCertificate and what snmpy's
 codec cannot do: decoding ``02 81 01 00`` and re-encoding gives ``02 01 00``, four octets
 become three, and the original is gone.
 
@@ -28,11 +28,24 @@ from .oid import check_oid
 from .tag import Tag, decode_tag, encode_tag
 from .time import check_generalized_time, check_utc_time
 
-__all__ = ["MAX_DEPTH", "Node", "decode", "encode_der"]
+__all__ = ["MAX_DEPTH", "Defect", "Node", "decode", "encode_der", "iter_defects"]
 
 # Nesting limit. 10,000 levels is the corpus case, and CPython's own recursion limit is the
 # wrong place to discover it, so the decoder counts depth and raises DepthExceeded.
 MAX_DEPTH = 64
+
+
+@dataclass(frozen=True, slots=True)
+class Defect:
+    """A value-level fault that was reported rather than refused.
+
+    Only produced when the caller asked for ``lenient_values=True``. ``rule`` is the same name the
+    strict path puts in ``DerViolation.rule``, so one vocabulary serves both modes.
+    """
+
+    rule: str
+    message: str
+    offset: int | None
 
 
 @dataclass(slots=True)
@@ -48,6 +61,7 @@ class Node:
     raw: bytes
     payload: bytes | None = None
     children: tuple[Node, ...] = ()
+    defects: tuple[Defect, ...] = ()
 
     @property
     def constructed(self) -> bool:
@@ -66,12 +80,18 @@ def decode(
     *,
     der: bool = False,
     max_depth: int = MAX_DEPTH,
+    lenient_values: bool = False,
 ) -> tuple[Node, int]:
     """Parse one object, returning it and the offset just past its last octet.
 
     With ``der=True`` every BER toleration becomes a ``DerViolation``. With ``der=False`` the
     encoding is accepted but still fully framed: tolerance is about canonicality, never about
     whether the bytes make sense, and a truncated buffer raises TruncatedError either way.
+
+    ``lenient_values=True`` changes one thing: a *value* that is no member of its type (today only a
+    PrintableString outside X.680 Table 10, rule ``printable-charset``) is kept, with the octets
+    untouched, and recorded in ``Node.defects`` instead of raising. Every spelling rule of DER is
+    still enforced under ``der=True``. See ``iter_defects`` for collecting them.
 
     Raises:
         TruncatedError: the buffer ends inside the object, at any depth.
@@ -82,7 +102,9 @@ def decode(
     """
     if offset >= len(buffer):
         raise TruncatedError("buffer is empty at the requested offset", offset=offset)
-    return _parse(buffer, offset, der=der, depth=1, max_depth=max_depth, limit=None)
+    return _parse(
+        buffer, offset, der=der, depth=1, max_depth=max_depth, limit=None, lenient=lenient_values
+    )
 
 
 def _parse(
@@ -93,6 +115,7 @@ def _parse(
     depth: int,
     max_depth: int,
     limit: int | None,
+    lenient: bool = False,
 ) -> tuple[Node, int]:
     """Parse one object, bounded by ``limit`` when it is a child.
 
@@ -126,7 +149,13 @@ def _parse(
                 offset=after_tag,
             )
         children, end = _children_indefinite(
-            buffer, content_start, der=der, depth=depth, max_depth=max_depth, limit=limit
+            buffer,
+            content_start,
+            der=der,
+            depth=depth,
+            max_depth=max_depth,
+            limit=limit,
+            lenient=lenient,
         )
         return Node(tag=tag, raw=buffer[offset:end], children=children), end
 
@@ -146,7 +175,13 @@ def _parse(
 
     if tag.constructed:
         children, cursor = _children_definite(
-            buffer, content_start, content_end, der=der, depth=depth, max_depth=max_depth
+            buffer,
+            content_start,
+            content_end,
+            der=der,
+            depth=depth,
+            max_depth=max_depth,
+            lenient=lenient,
         )
         if cursor != content_end:
             # Unreachable while _parse honours limit, and a real check rather than an assert:
@@ -158,14 +193,38 @@ def _parse(
             # here. Checking only the primitive branch - as the first draft of this function
             # did - silently leaves the one DER restriction that X.509 name comparison
             # depends on unenforced.
-            _der_value_check(tag, b"", node, offset=content_start)
+            _der_value_check(tag, b"", node, offset=content_start, lenient=lenient)
         return node, content_end
 
     payload = buffer[content_start:content_end]
     node = Node(tag=tag, raw=buffer[offset:content_end], payload=payload)
     if der:
-        _der_value_check(tag, payload, node, offset=content_start)
+        _der_value_check(tag, payload, node, offset=content_start, lenient=lenient)
+    elif lenient and tag.is_universal() and tag.number == 19:
+        _record_charset(node, payload, offset=content_start)
     return node, content_end
+
+
+def _record_charset(node: Node, payload: bytes, *, offset: int) -> None:
+    """Keep the octets and note the refusal the strict path would have made."""
+    from .der import check_printable_string
+
+    try:
+        check_printable_string(payload, offset=offset)
+    except DerViolation as violation:
+        node.defects = (
+            Defect(
+                rule=violation.rule or "printable-charset", message=str(violation), offset=offset
+            ),
+        )
+
+
+def iter_defects(node: Node) -> tuple[Defect, ...]:
+    """Every defect recorded anywhere in the tree under ``node``, in document order."""
+    found: list[Defect] = list(node.defects)
+    for child in node.children:
+        found.extend(iter_defects(child))
+    return tuple(found)
 
 
 def encode_der(node: Node) -> bytes:
@@ -191,6 +250,7 @@ def _children_definite(
     der: bool,
     depth: int,
     max_depth: int,
+    lenient: bool = False,
 ) -> tuple[tuple[Node, ...], int]:
     """Parse children until the parent's content is exactly consumed.
 
@@ -201,7 +261,13 @@ def _children_definite(
     cursor = start
     while cursor < end:
         child, cursor = _parse(
-            buffer, cursor, der=der, depth=depth + 1, max_depth=max_depth, limit=end
+            buffer,
+            cursor,
+            der=der,
+            depth=depth + 1,
+            max_depth=max_depth,
+            limit=end,
+            lenient=lenient,
         )
         children.append(child)
     return tuple(children), cursor
@@ -215,6 +281,7 @@ def _children_indefinite(
     depth: int,
     max_depth: int,
     limit: int | None,
+    lenient: bool = False,
 ) -> tuple[tuple[Node, ...], int]:
     """Parse children until an end-of-contents marker **at an object boundary**.
 
@@ -234,12 +301,20 @@ def _children_indefinite(
         if buffer[cursor] == 0x00 and buffer[cursor + 1] == 0x00:
             return tuple(children), cursor + 2
         child, cursor = _parse(
-            buffer, cursor, der=der, depth=depth + 1, max_depth=max_depth, limit=limit
+            buffer,
+            cursor,
+            der=der,
+            depth=depth + 1,
+            max_depth=max_depth,
+            limit=limit,
+            lenient=lenient,
         )
         children.append(child)
 
 
-def _der_value_check(tag: Tag, payload: bytes, node: Node, *, offset: int) -> None:
+def _der_value_check(
+    tag: Tag, payload: bytes, node: Node, *, offset: int, lenient: bool = False
+) -> None:
     """Apply the value-level DER restrictions assertable without a schema.
 
     Imported lazily because der.py imports this module: a top-level import here would be a
@@ -282,4 +357,7 @@ def _der_value_check(tag: Tag, payload: bytes, node: Node, *, offset: int) -> No
         # 18-22 and 25-30; 13 is Relative-OID and 14 is the TIME type). Unlike every other check here this
         # one refuses a *value*, not a spelling, so it is deliberately absent from the tolerant path: a
         # certificate that shipped a `&` in a PrintableString must stay inspectable.
-        check_printable_string(payload, offset=offset)
+        if lenient:
+            _record_charset(node, payload, offset=offset)
+        else:
+            check_printable_string(payload, offset=offset)

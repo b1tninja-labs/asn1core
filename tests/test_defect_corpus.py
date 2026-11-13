@@ -321,7 +321,7 @@ def test_original_bytes_survive_a_noncanonical_parse() -> None:
 
     02 81 01 00 is INTEGER 0 written with a long-form length: legal BER, four octets. The
     reference codec decodes it, re-encodes as 02 01 00, and the original is gone - which does
-    not merely lose a convenience. RFC 5280 4.1.3.2 requires the CA signature to be verified
+    not merely lose a convenience. RFC 5280 4.1.1.3 requires the CA signature to be verified
     over the DER encoding of the TBSCertificate, and there is nothing to verify over once the
     octets have been rebuilt.
     """

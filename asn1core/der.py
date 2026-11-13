@@ -21,7 +21,7 @@ Two of these are load-bearing for certificate work in a way that surprises peopl
 from __future__ import annotations
 
 from .errors import DerViolation
-from .node import Node
+from .node import Defect, Node, iter_defects
 
 __all__ = [
     "PRINTABLE_ALPHABET",
@@ -30,6 +30,7 @@ __all__ = [
     "check_integer",
     "check_printable_string",
     "check_set_of",
+    "der_violations",
     "validate_der",
 ]
 
@@ -52,6 +53,37 @@ def validate_der(buffer: bytes) -> Node:
             offset=end,
         )
     return node
+
+
+def der_violations(buffer: bytes) -> tuple[Defect, ...]:
+    """Why ``buffer`` is not canonical DER, as data: rule name and offset, never an exception.
+
+    Empty means ``validate_der`` would accept it. A *spelling* violation (non-minimal length or
+    integer, unsorted SET OF, ...) stops a strict parse at the first one, so at most one is listed;
+    after it the buffer is re-read as BER so that value-level findings (a PrintableString outside
+    X.680 Table 10) are still collected. Framing faults that BER also refuses (truncation, a bad
+    tag) are not violations of DER alone and still raise ``DecodeError``.
+    """
+    from .node import decode
+
+    found: list[Defect] = []
+    try:
+        node, end = decode(buffer, der=True, lenient_values=True)
+    except DerViolation as violation:
+        found.append(
+            Defect(rule=violation.rule or "der", message=str(violation), offset=violation.offset)
+        )
+        node, end = decode(buffer, der=False, lenient_values=True)
+    found.extend(iter_defects(node))
+    if end != len(buffer) and not any(d.rule == "trailing-octets" for d in found):
+        found.append(
+            Defect(
+                rule="trailing-octets",
+                message=f"{len(buffer) - end} octets remain after the first object",
+                offset=end,
+            )
+        )
+    return tuple(found)
 
 
 def check_integer(content: bytes, *, offset: int | None = None) -> int:

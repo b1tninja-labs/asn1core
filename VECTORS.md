@@ -158,7 +158,7 @@ with their SHA-256 recorded in the manifest:
 
 For each fixture: verify the signature against the **stored original bytes**. If a fixture's
 signature only verifies after re-serialisation, then the fixture, the encoder, or the parser
-is broken - and RFC 5280 §4.1.3.2 says which of those is disqualifying.
+is broken - and RFC 5280 §4.1.1.3 says which of those is disqualifying.
 
 ### What is in the repo today
 

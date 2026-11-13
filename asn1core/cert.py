@@ -22,7 +22,7 @@ from dataclasses import dataclass
 
 from .errors import CertificateError
 from .name import Name, parse_name
-from .node import Node, decode
+from .node import Defect, Node, decode
 from .oid import decode_oid
 from .tag import Tag, TagClass
 from .time import check_generalized_time, check_utc_time
@@ -95,6 +95,7 @@ class Certificate:
     validity: Validity
     subject_public_key_info: bytes
     extensions: tuple[Extension, ...]
+    defects: tuple[Defect, ...] = ()
 
     @property
     def critical_extensions(self) -> tuple[Extension, ...]:
@@ -121,8 +122,13 @@ class Certificate:
         return self.issuer == self.subject
 
 
-def parse_certificate(buffer: bytes, *, der: bool = True) -> Certificate:
+def parse_certificate(
+    buffer: bytes, *, der: bool = True, lenient_values: bool = False
+) -> Certificate:
     """Read a certificate's contents, locating fields by tag rather than by position.
+
+    ``lenient_values=True`` keeps a value outside its type's alphabet and lists it in ``defects``
+    (see ``certificate_parts``); DER spelling rules still apply.
 
     Raises:
         CertificateError: the document is not a certificate, or a field it requires holds
@@ -130,8 +136,8 @@ def parse_certificate(buffer: bytes, *, der: bool = True) -> Certificate:
             extension list that is not a SEQUENCE of well-formed `Extension`.
         DerViolation, TruncatedError, DecodeError: from the codec, as usual.
     """
-    parts = certificate_parts(buffer, der=der)
-    tbs, _ = decode(parts.tbs_certificate, der=der)
+    parts = certificate_parts(buffer, der=der, lenient_values=lenient_values)
+    tbs, _ = decode(parts.tbs_certificate, der=der, lenient_values=lenient_values)
 
     fields = list(tbs.children)
     version = 0
@@ -188,6 +194,7 @@ def parse_certificate(buffer: bytes, *, der: bool = True) -> Certificate:
         validity=_read_validity(head[3]),
         subject_public_key_info=parts.subject_public_key_info,
         extensions=_read_extensions(rest),
+        defects=parts.defects,
     )
 
 

@@ -24,6 +24,7 @@ from .der import (
     check_integer,
     check_printable_string,
     check_set_of,
+    der_violations,
     validate_der,
 )
 from .errors import (
@@ -46,7 +47,7 @@ from .name import (
     parse_name,
     within,
 )
-from .node import MAX_DEPTH, Node, decode, encode_der
+from .node import MAX_DEPTH, Defect, Node, decode, encode_der, iter_defects
 from .oid import MAX_ARC_VALUE, MAX_OID_ARCS, check_oid, decode_oid, encode_oid, parse_oid_string
 from .stringprep import (
     insignificant_space,
@@ -104,6 +105,7 @@ __all__ = [
     "CertificateParts",
     "Crl",
     "DecodeError",
+    "Defect",
     "DepthExceeded",
     "DerViolation",
     "Extension",
@@ -130,6 +132,7 @@ __all__ = [
     "decode_length",
     "decode_oid",
     "decode_tag",
+    "der_violations",
     "encode_der",
     "encode_generalized_time",
     "encode_length",
@@ -138,6 +141,7 @@ __all__ = [
     "encode_utc_time",
     "insignificant_space",
     "issuer",
+    "iter_defects",
     "map_characters",
     "names_equal",
     "normalize_value",

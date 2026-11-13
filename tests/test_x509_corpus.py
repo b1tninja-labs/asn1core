@@ -106,7 +106,7 @@ def test_the_extracted_digests_match_an_independent_implementation(
 def test_the_signature_pieces_are_all_present_for_verification(
     fixture: tuple[str, bytes],
 ) -> None:
-    """What RFC 5280 §4.1.3.2 actually needs: the stored TBS bytes, the algorithm, the bits.
+    """What RFC 5280 §4.1.1.3 actually needs: the stored TBS bytes, the algorithm, the bits.
 
     The signature value is the BIT STRING's payload with the leading unused-bits octet removed.
     Handing a caller the raw content octets instead would append a zero byte to every signature

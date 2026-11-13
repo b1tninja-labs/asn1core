@@ -10,7 +10,7 @@ quietly. Nothing here is published, and no release claim is made.
 
 ## Why this exists
 
-RFC 5280 §4.1.3.2 requires a CA signature to be verified over the DER encoding of the
+RFC 5280 §4.1.1.3 requires a CA signature to be verified over the DER encoding of the
 `TBSCertificate`. A codec that parses, discards the original bytes and re-encodes can only
 match that signature by luck - and a codec that *does* match it by luck will disagree with
 the first peer whose encoder differs, which is the failure mode this package exists to make
