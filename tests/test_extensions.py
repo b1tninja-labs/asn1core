@@ -14,20 +14,27 @@ import pytest
 from asn1core.extensions import (
     ExtensionError,
     GeneralName,
+    distribution_point_names,
     parse_access_descriptions,
     parse_authority_key_identifier,
     parse_basic_constraints,
+    parse_certificate_issuer,
     parse_certificate_policies,
     parse_crl_distribution_points,
+    parse_crl_number,
+    parse_delta_crl_indicator,
     parse_extended_key_usage,
+    parse_freshest_crl,
     parse_general_names,
     parse_inhibit_any_policy,
+    parse_issuing_distribution_point,
     parse_key_usage,
     parse_name_constraints,
     parse_policy_constraints,
     parse_policy_mappings,
     parse_subject_key_identifier,
 )
+from asn1core.name import Name, names_equal, parse_name
 from asn1core.node import decode
 
 
@@ -286,6 +293,149 @@ def test_crl_distribution_point_relative_name_is_kept_as_a_set() -> None:
     rdn = tlv(0xA1, seq(oid("550403"), tlv(0x0C, b"x")))
     dp = parse_crl_distribution_points(seq(seq(tlv(0xA0, rdn))))[0]
     assert dp.relative_name == tlv(0x31, seq(oid("550403"), tlv(0x0C, b"x")))
+
+
+# ---- CRL extensions: RFC 5280 sections 5.2.3 to 5.2.6 and 5.3.3 ----------------------------
+
+CN_X = seq(oid("550403"), tlv(0x13, b"x"))  # AttributeTypeAndValue cn=x, PrintableString
+
+
+def test_issuing_distribution_point_every_field() -> None:
+    full = tlv(0xA0, tlv(0xA0, tlv(0x86, b"http://crl.test/a.crl")))
+    value = seq(full, h("8101ff"), h("83020640"), h("8401ff"))
+    idp = parse_issuing_distribution_point(value)
+    assert idp.full_name is not None
+    assert idp.full_name[0].value == "http://crl.test/a.crl"
+    assert idp.only_contains_user_certs
+    assert not idp.only_contains_ca_certs
+    assert idp.only_some_reasons == frozenset({"keyCompromise"})
+    assert idp.indirect_crl
+    assert not idp.only_contains_attribute_certs
+    assert idp.distribution_point_present
+    assert not idp.empty
+    assert idp.raw == value
+
+
+def test_issuing_distribution_point_absent_fields_take_their_defaults_and_empty_is_data() -> None:
+    idp = parse_issuing_distribution_point(seq())
+    assert idp.empty
+    assert idp.only_some_reasons is None  # absent: all reason codes (section 5.2.5)
+    assert not idp.indirect_crl
+    assert not idp.only_contains_ca_certs
+    assert not idp.only_contains_user_certs
+
+
+def test_issuing_distribution_point_encoded_default_false_is_refused() -> None:
+    with pytest.raises(ExtensionError, match=r"X\.690 11\.5"):
+        parse_issuing_distribution_point(seq(h("820100")))
+
+
+def test_issuing_distribution_point_two_only_contains_flags_are_refused() -> None:
+    with pytest.raises(ExtensionError, match="at most one"):
+        parse_issuing_distribution_point(seq(h("8101ff"), h("8201ff")))
+    with pytest.raises(ExtensionError, match="at most one"):
+        parse_issuing_distribution_point(seq(h("8201ff"), h("8501ff")))
+
+
+def test_issuing_distribution_point_fields_out_of_order_are_refused() -> None:
+    with pytest.raises(ExtensionError, match="unexpected element"):
+        parse_issuing_distribution_point(seq(h("8401ff"), h("8101ff")))
+    with pytest.raises(ExtensionError, match=r"11\.2\.2"):
+        parse_issuing_distribution_point(seq(h("83020040")))
+
+
+def test_relative_distribution_point_name_is_appended_to_the_crl_issuer() -> None:
+    idp = parse_issuing_distribution_point(seq(tlv(0xA0, tlv(0xA1, CN_X))))
+    assert idp.relative_name == tlv(0x31, CN_X)
+    issuer = parse_name(decode(seq(tlv(0x31, seq(oid("550406"), tlv(0x13, b"US")))))[0])
+    (name,) = distribution_point_names(idp.full_name, idp.relative_name, issuer)
+    assert name.kind == "directoryName"
+    expected = parse_name(
+        decode(seq(tlv(0x31, seq(oid("550406"), tlv(0x13, b"US"))), tlv(0x31, CN_X)))[0]
+    )
+    assert isinstance(name.value, type(expected))
+    assert names_equal(name.value, expected)
+    assert distribution_point_names(None, None, issuer) == ()
+
+
+def test_crl_number_and_base_crl_number() -> None:
+    assert parse_crl_number(h("020101")) == 1
+    assert parse_crl_number(h("0215" + "7f" + "ff" * 20)) == int("7f" + "ff" * 20, 16)
+    assert parse_delta_crl_indicator(h("02020100")) == 256
+    with pytest.raises(ExtensionError, match=r"\(0\.\.MAX\)"):
+        parse_crl_number(h("0201ff"))
+    with pytest.raises(ExtensionError, match="INTEGER"):
+        parse_delta_crl_indicator(h("0500"))
+
+
+def test_certificate_issuer_and_freshest_crl() -> None:
+    (name,) = parse_certificate_issuer(seq(tlv(0xA4, seq(tlv(0x31, CN_X)))))
+    assert name.kind == "directoryName"
+    (point,) = parse_freshest_crl(seq(seq(tlv(0xA0, tlv(0xA0, tlv(0x86, b"http://d.test"))))))
+    assert point.full_name is not None
+    assert point.full_name[0].value == "http://d.test"
+
+
+def test_crl_extension_decoders_agree_with_cryptography() -> None:
+    pytest.importorskip("cryptography")
+    import datetime
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives.serialization import Encoding
+    from cryptography.x509.oid import NameOID
+
+    from asn1core import parse_crl
+    from asn1core.extensions import decode_extension
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    issuer = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "ca")])
+    now = datetime.datetime(2026, 1, 1)
+    other = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "other")])
+    entry = (
+        x509.RevokedCertificateBuilder()
+        .serial_number(9)
+        .revocation_date(now)
+        .add_extension(x509.CertificateIssuer([x509.DirectoryName(other)]), critical=True)
+        .build()
+    )
+    crl = (
+        x509.CertificateRevocationListBuilder()
+        .issuer_name(issuer)
+        .last_update(now)
+        .next_update(now + datetime.timedelta(days=1))
+        .add_extension(x509.CRLNumber(42), critical=False)
+        .add_extension(x509.DeltaCRLIndicator(40), critical=True)
+        .add_extension(
+            x509.IssuingDistributionPoint(
+                full_name=[x509.UniformResourceIdentifier("http://crl.test/d.crl")],
+                relative_name=None,
+                only_contains_user_certs=False,
+                only_contains_ca_certs=True,
+                only_some_reasons=frozenset({x509.ReasonFlags.key_compromise}),
+                indirect_crl=True,
+                only_contains_attribute_certs=False,
+            ),
+            critical=True,
+        )
+        .add_revoked_certificate(entry)
+        .sign(key, hashes.SHA256())
+    )
+    parsed = parse_crl(crl.public_bytes(Encoding.DER))
+    decoded: dict[tuple[int, ...], Any] = {e.oid: decode_extension(e) for e in parsed.extensions}
+    assert decoded[(2, 5, 29, 20)] == 42
+    assert decoded[(2, 5, 29, 27)] == 40
+    idp = decoded[(2, 5, 29, 28)]
+    assert idp.full_name[0].value == "http://crl.test/d.crl"
+    assert idp.only_contains_ca_certs
+    assert idp.indirect_crl
+    assert idp.only_some_reasons == frozenset({"keyCompromise"})
+    (revoked,) = parsed.revoked
+    (entry_extension,) = revoked.extensions
+    names = parse_certificate_issuer(entry_extension.value)
+    assert isinstance(names[0].value, Name)
+    assert names[0].value.common_name == "other"
 
 
 # ---- agreement with cryptography ----------------------------------------------------------

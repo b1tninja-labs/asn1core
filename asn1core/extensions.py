@@ -21,9 +21,16 @@ different reason, RFC 5280 section 4.2.1.3 ("at least one of the bits MUST be se
 **DEFAULT values** are refused when encoded (X.690 11.5): ``BasicConstraints.cA`` FALSE and
 ``GeneralSubtree.minimum`` 0 must be absent in DER.
 
+**CRL extensions** (RFC 5280 sections 5.2 and 5.3): cRLNumber and deltaCRLIndicator (5.2.3,
+5.2.4; ``BaseCRLNumber ::= CRLNumber ::= INTEGER (0..MAX)``), issuingDistributionPoint (5.2.5),
+freshestCRL (5.2.6, the CRLDistributionPoints syntax) and certificateIssuer (5.3.3, GeneralNames).
+crlReason is read by `crl.parse_crl` itself. The IDP decoder refuses encoded DEFAULT FALSE booleans
+(X.690 11.5) and more than one of the three "onlyContains" booleans TRUE, which the ASN.1 module's
+own comment forbids; the empty-SEQUENCE rule of section 5.2.5 binds CRL issuers and is reported as
+`IssuingDistributionPoint.empty`, not refused.
+
 What is not here: the SCT list and other extensions outside RFC 5280 (ctspy, shaken and the RFC 3779
-resources in `resources.py` decode their own), CRL-only extensions beyond ReasonFlags, and the
-legacy Netscape types.
+resources in `resources.py` decode their own), and the legacy Netscape types.
 """
 
 from __future__ import annotations
@@ -33,7 +40,8 @@ from dataclasses import dataclass
 from .cert import Extension
 from .der import check_bit_string
 from .errors import CertificateError
-from .name import parse_name
+from .length import encode_length
+from .name import Name, parse_name
 from .node import Node, decode
 from .oid import decode_oid, parse_oid_string
 from .tag import Tag, TagClass
@@ -47,21 +55,28 @@ __all__ = [
     "ExtensionError",
     "GeneralName",
     "GeneralSubtree",
+    "IssuingDistributionPoint",
     "KeyUsage",
     "NameConstraints",
     "PolicyConstraints",
     "PolicyInformation",
     "PolicyMapping",
     "decode_extension",
+    "distribution_point_names",
     "named_bits",
     "parse_access_descriptions",
     "parse_authority_key_identifier",
     "parse_basic_constraints",
+    "parse_certificate_issuer",
     "parse_certificate_policies",
     "parse_crl_distribution_points",
+    "parse_crl_number",
+    "parse_delta_crl_indicator",
     "parse_extended_key_usage",
+    "parse_freshest_crl",
     "parse_general_names",
     "parse_inhibit_any_policy",
+    "parse_issuing_distribution_point",
     "parse_key_usage",
     "parse_name_constraints",
     "parse_policy_constraints",
@@ -589,6 +604,45 @@ class DistributionPoint:
     crl_issuer: tuple[GeneralName, ...] | None
 
 
+def _distribution_point_name(
+    slot: Node, what: str
+) -> tuple[tuple[GeneralName, ...] | None, bytes | None]:
+    """``[0] DistributionPointName`` (a tagged CHOICE, so explicit): (fullName, relative RDN)."""
+    if len(slot.children) != 1:
+        raise ExtensionError(f"{what} is [0] EXPLICIT holding one choice")
+    choice = slot.children[0]
+    if choice.tag == _ctx(0, True):
+        return parse_general_names(choice, "fullName", implicit=True), None
+    if choice.tag == _ctx(1, True):
+        if not choice.children:
+            raise ExtensionError("nameRelativeToCRLIssuer holds no attribute")
+        # implicit [1] over SET OF: re-tag as the SET it stands for
+        return None, b"\x31" + choice.raw[1:]
+    raise ExtensionError(f"DistributionPointName alternative {choice.tag!r}")
+
+
+def distribution_point_names(
+    full_name: tuple[GeneralName, ...] | None, relative_name: bytes | None, base: Name
+) -> tuple[GeneralName, ...]:
+    """The names a DistributionPointName stands for, as RFC 5280 section 4.2.1.13 resolves them.
+
+    A fullName is its own answer. For nameRelativeToCRLIssuer, "The fragment is appended to the
+    X.500 distinguished name of the CRL issuer to obtain the distribution point name": ``base`` is
+    that name (the cRLIssuer when the DistributionPoint has one, otherwise the certificate's
+    issuer; for an issuing distribution point, the CRL's issuer), and the result is one
+    directoryName whose last RDN is the fragment. Neither present gives the empty tuple.
+    """
+    if full_name is not None:
+        return full_name
+    if relative_name is None:
+        return ()
+    head, _ = decode(base.raw, der=False)
+    content = b"".join(child.raw for child in head.children) + relative_name
+    raw = b"\x30" + encode_length(len(content)) + content
+    name = parse_name(decode(raw, der=False)[0])
+    return (GeneralName("directoryName", name, b"\xa4" + encode_length(len(raw)) + raw),)
+
+
 def parse_crl_distribution_points(value: bytes) -> tuple[DistributionPoint, ...]:
     """CRLDistributionPoints and FreshestCRL (RFC 5280 4.2.1.13, 5.2.6)."""
     out: list[DistributionPoint] = []
@@ -596,19 +650,7 @@ def parse_crl_distribution_points(value: bytes) -> tuple[DistributionPoint, ...]
         parts = list(_sequence(dp, "DistributionPoint"))
         full = rel = reasons = issuer = None
         if parts and parts[0].tag == _ctx(0, True):
-            slot = parts.pop(0)
-            if len(slot.children) != 1:
-                raise ExtensionError("distributionPoint is [0] EXPLICIT holding one choice")
-            choice = slot.children[0]
-            if choice.tag == _ctx(0, True):
-                full = parse_general_names(choice, "fullName", implicit=True)
-            elif choice.tag == _ctx(1, True):
-                if not choice.children:
-                    raise ExtensionError("nameRelativeToCRLIssuer holds no attribute")
-                # implicit [1] over SET OF: re-tag as the SET it stands for
-                rel = b"\x31" + choice.raw[1:]
-            else:
-                raise ExtensionError(f"DistributionPointName alternative {choice.tag!r}")
+            full, rel = _distribution_point_name(parts.pop(0), "distributionPoint")
         if parts and parts[0].tag == _ctx(1, False):
             reasons = parse_reason_flags(parts.pop(0))
         if parts and parts[0].tag == _ctx(2, True):
@@ -617,6 +659,138 @@ def parse_crl_distribution_points(value: bytes) -> tuple[DistributionPoint, ...]
             raise ExtensionError(f"unexpected element in DistributionPoint: {parts[0].tag!r}")
         out.append(DistributionPoint(full, rel, reasons, issuer))
     return tuple(out)
+
+
+def parse_freshest_crl(value: bytes) -> tuple[DistributionPoint, ...]:
+    """FreshestCRL ::= CRLDistributionPoints (RFC 5280 sections 4.2.1.15 and 5.2.6)."""
+    return parse_crl_distribution_points(value)
+
+
+# ---- CRL and CRL entry extensions (RFC 5280 sections 5.2 and 5.3) ---------------------------
+
+
+def parse_crl_number(value: bytes) -> int:
+    """``CRLNumber ::= INTEGER (0..MAX)`` (RFC 5280 section 5.2.3).
+
+    "CRL verifiers MUST be able to handle CRLNumber values up to 20 octets": Python integers have
+    no bound, so nothing is refused for length; the 20-octet ceiling binds issuers and is the
+    caller's to report.
+    """
+    node = _whole(value, "CRLNumber")
+    if node.tag != _INTEGER:
+        raise ExtensionError(f"CRLNumber is an INTEGER, found tag {node.tag!r}")
+    return _non_negative(node, "CRLNumber")
+
+
+def parse_delta_crl_indicator(value: bytes) -> int:
+    """``BaseCRLNumber ::= CRLNumber`` (RFC 5280 section 5.2.4): the base CRL's number."""
+    node = _whole(value, "BaseCRLNumber")
+    if node.tag != _INTEGER:
+        raise ExtensionError(f"BaseCRLNumber is an INTEGER, found tag {node.tag!r}")
+    return _non_negative(node, "BaseCRLNumber")
+
+
+def parse_certificate_issuer(value: bytes) -> tuple[GeneralName, ...]:
+    """``CertificateIssuer ::= GeneralNames`` (RFC 5280 section 5.3.3), a CRL entry extension."""
+    return parse_general_names(_whole(value, "CertificateIssuer"), "CertificateIssuer")
+
+
+@dataclass(frozen=True, slots=True)
+class IssuingDistributionPoint:
+    """IssuingDistributionPoint (RFC 5280 section 5.2.5).
+
+    ``full_name`` and ``relative_name`` are the DistributionPointName alternatives as in
+    `DistributionPoint` (resolve a relative name against the CRL issuer with
+    `distribution_point_names`). ``only_some_reasons`` is None when absent, which section 5.2.5
+    reads as "all reason codes". The booleans are False when absent (their DEFAULT).
+    """
+
+    full_name: tuple[GeneralName, ...] | None
+    relative_name: bytes | None
+    only_contains_user_certs: bool
+    only_contains_ca_certs: bool
+    only_some_reasons: frozenset[str] | None
+    indirect_crl: bool
+    only_contains_attribute_certs: bool
+    raw: bytes
+
+    @property
+    def distribution_point_present(self) -> bool:
+        return self.full_name is not None or self.relative_name is not None
+
+    @property
+    def empty(self) -> bool:
+        """The empty SEQUENCE that section 5.2.5 says conforming CRL issuers "MUST NOT issue"."""
+        return not (
+            self.distribution_point_present
+            or self.only_contains_user_certs
+            or self.only_contains_ca_certs
+            or self.only_some_reasons is not None
+            or self.indirect_crl
+            or self.only_contains_attribute_certs
+        )
+
+
+def _implicit_true(node: Node, what: str) -> bool:
+    """``[n] BOOLEAN DEFAULT FALSE``: present means TRUE; DER never encodes the DEFAULT."""
+    if node.tag.constructed or node.payload is None or len(node.payload) != 1:
+        raise ExtensionError(f"{what} is a primitive BOOLEAN of one octet")
+    if node.payload == b"\x00":
+        raise ExtensionError(f"{what} FALSE is the DEFAULT and DER omits it (X.690 11.5)")
+    if node.payload != b"\xff":
+        raise ExtensionError(f"{what} TRUE is encoded FF in DER (X.690 11.1)")
+    return True
+
+
+def parse_issuing_distribution_point(value: bytes) -> IssuingDistributionPoint:
+    """IssuingDistributionPoint (RFC 5280 section 5.2.5), from the implicitly tagged module A.2.
+
+    Raises:
+        ExtensionError: a field out of order or unknown, an encoded DEFAULT FALSE, or more than one
+            of onlyContainsUserCerts, onlyContainsCACerts and onlyContainsAttributeCerts TRUE
+            ("at most one ... may be set to TRUE", the comment in the ASN.1 of section 5.2.5).
+    """
+    node = _whole(value, "IssuingDistributionPoint")
+    parts = list(_sequence(node, "IssuingDistributionPoint"))
+    full = rel = reasons = None
+    flags = {1: False, 2: False, 4: False, 5: False}
+    names = {
+        1: "onlyContainsUserCerts",
+        2: "onlyContainsCACerts",
+        4: "indirectCRL",
+        5: "onlyContainsAttributeCerts",
+    }
+    if parts and parts[0].tag == _ctx(0, True):
+        full, rel = _distribution_point_name(parts.pop(0), "distributionPoint")
+    for number in (1, 2, 3, 4, 5):
+        if not parts or parts[0].tag.tag_class != TagClass.context:
+            break
+        if parts[0].tag.number != number:
+            continue
+        field = parts.pop(0)
+        if number == 3:
+            if field.tag.constructed:
+                raise ExtensionError("onlySomeReasons is a primitive BIT STRING")
+            reasons = parse_reason_flags(field)
+        else:
+            flags[number] = _implicit_true(field, names[number])
+    if parts:
+        raise ExtensionError(f"unexpected element in IssuingDistributionPoint: {parts[0].tag!r}")
+    if sum((flags[1], flags[2], flags[5])) > 1:
+        raise ExtensionError(
+            "at most one of onlyContainsUserCerts, onlyContainsCACerts and "
+            "onlyContainsAttributeCerts may be TRUE (RFC 5280 section 5.2.5)"
+        )
+    return IssuingDistributionPoint(
+        full_name=full,
+        relative_name=rel,
+        only_contains_user_certs=flags[1],
+        only_contains_ca_certs=flags[2],
+        only_some_reasons=reasons,
+        indirect_crl=flags[4],
+        only_contains_attribute_certs=flags[5],
+        raw=value,
+    )
 
 
 # ---- dispatch -----------------------------------------------------------------------------
@@ -631,6 +805,10 @@ _DECODERS = {
         _whole(v, "IssuerAltName"), "IssuerAltName"
     ),
     parse_oid_string("2.5.29.19"): parse_basic_constraints,
+    parse_oid_string("2.5.29.20"): parse_crl_number,
+    parse_oid_string("2.5.29.27"): parse_delta_crl_indicator,
+    parse_oid_string("2.5.29.28"): parse_issuing_distribution_point,
+    parse_oid_string("2.5.29.29"): parse_certificate_issuer,
     parse_oid_string("2.5.29.30"): parse_name_constraints,
     parse_oid_string("2.5.29.31"): parse_crl_distribution_points,
     parse_oid_string("2.5.29.32"): parse_certificate_policies,

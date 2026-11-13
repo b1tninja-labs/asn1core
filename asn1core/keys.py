@@ -25,12 +25,23 @@ Rules enforced, each read through rfclib on 2026-11-13:
   does not restate the lengths; they are 32 (X25519) and 56 (X448) from RFC 7748 section 5, and
   32 (Ed25519) and 57 (Ed448) from RFC 8032 (sections 5.1.2 and 5.2.2, and section 7), and a key
   of any other length is refused.
+* ``id-dsa`` (RFC 3279 section 2.3.2): the domain parameters are optional, "When omitted, the
+  parameters component MUST be omitted entirely", so absent is `DsaPublicKey.parameters` None and a
+  NULL in their place is refused. Present parameters are ``Dss-Parms ::= SEQUENCE { p, q, g }``,
+  three positive INTEGERs. The key "MUST be ASN.1 DER encoded as an INTEGER" inside the BIT STRING
+  (``DSAPublicKey ::= INTEGER``), so it is read with DER whatever ``der`` says for the outer
+  document. **Inheritance is not done here**: section 2.3.2 says the issuer's parameters apply when
+  the subject's are omitted, and only a path knows the issuer (RFC 5280 section 6.1.4(e) carries
+  them as working_public_key_parameters), so absence is reported and the caller supplies them.
+  RFC 5480 restates these definitions in its Appendix A module and adds no rule for DSA keys.
 * Any other algorithm is returned as `UnknownKey`: OID, parameters and key bits untouched.
   Recognising an algorithm is not accepting it.
 
 RFC 8410 errata 6263, 6738, 7384 and 8297 are verified and concern sections 7 and 9 and the
 examples; none changes a rule used here. RFC 5480 errata 6670 and 8026 concern section 3 and
-section 4's table. RFC 3279 has five verified errata, none on section 2.3.1.
+section 4's table. RFC 3279 has five verified errata (307, 2048, 4036, 4102, 7296) and two held
+(1909, 6672), none on section 2.3.1 or 2.3.2; 4036 corrects the order of g in section 2.3.3
+(Diffie-Hellman), not the DSA text.
 """
 
 from __future__ import annotations
@@ -44,6 +55,7 @@ from .oid import decode_oid, parse_oid_string
 from .tag import Tag, TagClass
 
 __all__ = [
+    "ID_DSA",
     "ID_ECDSA_PUBLIC_KEY",
     "ID_ED448",
     "ID_ED25519",
@@ -53,6 +65,8 @@ __all__ = [
     "ID_X448",
     "ID_X25519",
     "AlgorithmIdentifier",
+    "DsaParameters",
+    "DsaPublicKey",
     "EcPublicKey",
     "OkpPublicKey",
     "PublicKey",
@@ -61,6 +75,7 @@ __all__ = [
     "SubjectPublicKeyInfo",
     "UnknownKey",
     "parse_algorithm_identifier",
+    "parse_dsa_parameters",
     "parse_spki",
 ]
 
@@ -72,6 +87,7 @@ ID_X25519 = parse_oid_string("1.3.101.110")  # RFC 8410 section 3
 ID_X448 = parse_oid_string("1.3.101.111")
 ID_ED25519 = parse_oid_string("1.3.101.112")
 ID_ED448 = parse_oid_string("1.3.101.113")
+ID_DSA = parse_oid_string("1.2.840.10040.4.1")  # RFC 3279 section 2.3.2
 
 # RFC 7748 section 5 (X25519 32 octets, X448 56) and RFC 8032 sections 5.1.5 and 5.2.5 (Ed25519 32,
 # Ed448 57). Read from those documents' own text, not from RFC 8410, which defers to them.
@@ -150,6 +166,31 @@ class OkpPublicKey:
 
 
 @dataclass(frozen=True, slots=True)
+class DsaParameters:
+    """``Dss-Parms`` (RFC 3279 section 2.3.2): the domain parameters p, q and g."""
+
+    p: int
+    q: int
+    g: int
+
+
+@dataclass(frozen=True, slots=True)
+class DsaPublicKey:
+    """A DSA key: ``y`` and the domain parameters, or None when the SPKI omitted them.
+
+    None is not "no parameters exist": RFC 3279 section 2.3.2 has them inherited from the issuer
+    when the issuer signed with DSA, and otherwise "distributed by other means". Deciding which is
+    the caller's (`with_parameters` builds the key once they are known).
+    """
+
+    y: int
+    parameters: DsaParameters | None
+
+    def with_parameters(self, parameters: DsaParameters) -> DsaPublicKey:
+        return DsaPublicKey(self.y, parameters)
+
+
+@dataclass(frozen=True, slots=True)
 class UnknownKey:
     """An algorithm this module does not interpret; ``key_bits`` is the BIT STRING content."""
 
@@ -157,7 +198,7 @@ class UnknownKey:
     unused_bits: int
 
 
-PublicKey = RsaPublicKey | EcPublicKey | OkpPublicKey | UnknownKey
+PublicKey = RsaPublicKey | EcPublicKey | OkpPublicKey | DsaPublicKey | UnknownKey
 
 
 @dataclass(frozen=True, slots=True)
@@ -230,6 +271,8 @@ def _read_key(algorithm: AlgorithmIdentifier, unused: int, data: bytes, *, der: 
                 f"{algorithm.dotted} public key is {len(data)} octets, expected {_OKP_LENGTH[oid]}"
             )
         return OkpPublicKey(algorithm=oid, key=data)
+    if oid == ID_DSA:
+        return _read_dsa(algorithm, unused, data)
     return UnknownKey(key_bits=data, unused_bits=unused)
 
 
@@ -253,6 +296,49 @@ def _read_rsa(data: bytes, *, der: bool) -> RsaPublicKey:
             raise PublicKeyError(f"{name} must be positive")
         values.append(value)
     return RsaPublicKey(modulus=values[0], public_exponent=values[1])
+
+
+def _positive(node: Node, what: str) -> int:
+    if node.tag != _INTEGER or node.payload is None:
+        raise PublicKeyError(f"{what} is an INTEGER, found tag {node.tag!r}")
+    value = int.from_bytes(node.payload, "big", signed=True)
+    if value <= 0:
+        raise PublicKeyError(f"{what} must be positive")
+    return value
+
+
+def parse_dsa_parameters(node: Node) -> DsaParameters:
+    """``Dss-Parms ::= SEQUENCE { p INTEGER, q INTEGER, g INTEGER }`` (RFC 3279 section 2.3.2).
+
+    ``node`` is the AlgorithmIdentifier's parameters element, decoded under whatever rules the
+    enclosing document was read with. Each value must be a positive INTEGER; whether p and q are
+    primes and g generates the order-q subgroup is the verifier's question, not this decoder's.
+
+    Raises:
+        PublicKeyError: NULL in place of the parameters (RFC 3279 section 2.3.2: when omitted
+            they "MUST be omitted entirely"), or anything but a SEQUENCE of three INTEGERs.
+    """
+    if node.tag == _NULL:
+        raise PublicKeyError(
+            "id-dsa parameters are omitted entirely or are Dss-Parms, never NULL "
+            "(RFC 3279 section 2.3.2)"
+        )
+    if node.tag != _SEQUENCE or len(node.children) != 3:
+        raise PublicKeyError("Dss-Parms is a SEQUENCE of p, q and g (RFC 3279 section 2.3.2)")
+    p, q, g = (_positive(child, name) for child, name in zip(node.children, "pqg", strict=True))
+    return DsaParameters(p=p, q=q, g=g)
+
+
+def _read_dsa(algorithm: AlgorithmIdentifier, unused: int, data: bytes) -> DsaPublicKey:
+    params = algorithm.parameters
+    parameters = None if params is None else parse_dsa_parameters(params)
+    _whole_octets(unused, "DSAPublicKey")
+    # "The DSA public key MUST be ASN.1 DER encoded as an INTEGER" (section 2.3.2), whatever rules
+    # the certificate around it was read under.
+    node, end = decode(data, der=True)
+    if end != len(data):
+        raise PublicKeyError("octets follow the DSAPublicKey INTEGER")
+    return DsaPublicKey(y=_positive(node, "DSAPublicKey"), parameters=parameters)
 
 
 def _read_ec(algorithm: AlgorithmIdentifier, unused: int, data: bytes) -> EcPublicKey:

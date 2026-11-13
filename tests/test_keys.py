@@ -14,15 +14,20 @@ import pytest
 
 from asn1core import parse_certificate
 from asn1core.keys import (
+    ID_DSA,
     ID_ED25519,
     ID_RSA_ENCRYPTION,
+    DsaParameters,
+    DsaPublicKey,
     EcPublicKey,
     OkpPublicKey,
     PublicKeyError,
     RsaPublicKey,
     UnknownKey,
+    parse_dsa_parameters,
     parse_spki,
 )
+from asn1core.node import decode
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -177,3 +182,138 @@ def test_fixture_certificates_agree_with_cryptography(name: str) -> None:
         size = (len(info.key.point) - 1) // 2
         assert int.from_bytes(info.key.point[1 : 1 + size], "big") == point.x
         assert int.from_bytes(info.key.point[1 + size :], "big") == point.y
+
+
+# ---- dk.spki-dsa: RFC 3279 section 2.3.2 ----------------------------------------------------
+
+
+def long_tlv(tag: int, content: bytes) -> bytes:
+    """A TLV of any length, for the DSA vectors (definite long form, X.690 8.1.3.5)."""
+    size = len(content)
+    if size < 0x80:
+        return bytes([tag, size]) + content
+    octets = size.to_bytes((size.bit_length() + 7) // 8, "big")
+    return bytes([tag, 0x80 | len(octets)]) + octets + content
+
+
+DSA_OID = oid("2a8648ce380401")
+
+# RFC 5280 Appendix C.3, "End Entity Certificate Using DSA": the annotated dump at offsets 227
+# (p), 359 (q), 382 (g) and 518 (y), copied from the specification's text.
+C3_P = bytes.fromhex(
+    "00B68B0F942B9ACEA525C6F2EDFCFB9532AC011233B9E01CAD909BBC48549EF394773C2C713555E6FE4F22CBD5D83E89"
+    "93334DFCBD4F41643EA29870EC31B450DEEBF198280AC93E44B3FD22979683D018A3E3BD355BFFEEA321726A7B96DAB9"
+    "3F1E5A90AF24D620F00D21A7D402B91AFCAC21FB9E949E4B42459E6AB24863FE43"
+)
+C3_Q = bytes.fromhex("00B20DB0B101DF0C6624FC1392BA55F77D577481E5")
+C3_G = bytes.fromhex(
+    "009ABF46B1F53F443DC9A565FB91C08E47F10AC30147C2444236A99281DE57C5E0688658007B1FF99B77A1C510A58091"
+    "7851513CF6FCFCCC46C68178928434F4933D0C387E1A5B994EAB1464F60C21224E28089C92B9669F40E895F6D5312AEF"
+    "39A262C7B26D9E58C43AA81181846DAFF8B419B4C211AED0223BAA207FEE1E5718"
+)
+C3_Y = bytes.fromhex(
+    "30B675F77C2031AE38BB7E0D2BABA09C4BDF20D524133CCD98E55F6CB7C1BA4ABAA9958053F00D72DC3337F4010BF504"
+    "1F9D2E1F62D8843A9B25095A2DC8468E2BD4F50D3BC72DC66CB998C1253A444E8ECA9561357CCE15315C23131EA205D1"
+    "7A241CCBD3720990FF9B9D28C0A10AEC469F0DB8D0DCD018A62B5EF98FB595BE"
+)
+
+
+def dss_parms(p: bytes = C3_P, q: bytes = C3_Q, g: bytes = C3_G) -> bytes:
+    return long_tlv(0x30, long_tlv(0x02, p) + long_tlv(0x02, q) + long_tlv(0x02, g))
+
+
+def dsa_spki(parameters: bytes, y: bytes = C3_Y, unused: int = 0) -> bytes:
+    key = long_tlv(0x02, y)
+    return long_tlv(
+        0x30, long_tlv(0x30, DSA_OID + parameters) + long_tlv(0x03, bytes([unused]) + key)
+    )
+
+
+def test_rfc_5280_appendix_c3_dsa_key_reads_p_q_g_and_y() -> None:
+    der = dsa_spki(dss_parms())
+    # The dump gives the SubjectPublicKeyInfo as 439 content octets at offset 206: four of header.
+    assert len(der) == 443
+    info = parse_spki(der)
+    assert info.algorithm.oid == ID_DSA
+    assert info.key == DsaPublicKey(
+        y=int.from_bytes(C3_Y, "big"),
+        parameters=DsaParameters(
+            p=int.from_bytes(C3_P, "big"),
+            q=int.from_bytes(C3_Q, "big"),
+            g=int.from_bytes(C3_G, "big"),
+        ),
+    )
+    assert isinstance(info.key, DsaPublicKey)
+    assert info.key.parameters is not None
+    assert info.key.parameters.p.bit_length() == 1024  # "a 1024-bit DSA public key"
+    assert info.key.parameters.q.bit_length() == 160
+
+
+def test_dsa_parameters_omitted_are_reported_absent_for_the_issuer_to_supply() -> None:
+    info = parse_spki(dsa_spki(b""))
+    assert isinstance(info.key, DsaPublicKey)
+    assert info.key.parameters is None
+    assert not info.algorithm.parameters_present
+    inherited = info.key.with_parameters(DsaParameters(p=23, q=11, g=4))
+    assert inherited.parameters == DsaParameters(p=23, q=11, g=4)
+    assert inherited.y == info.key.y
+
+
+def test_dsa_null_parameters_are_refused_because_omitted_means_omitted_entirely() -> None:
+    with pytest.raises(PublicKeyError, match="never NULL"):
+        parse_spki(dsa_spki(NULL))
+
+
+@pytest.mark.parametrize(
+    ("parameters", "text"),
+    [
+        (long_tlv(0x30, long_tlv(0x02, C3_P) + long_tlv(0x02, C3_Q)), "p, q and g"),
+        (dss_parms(g=b"\x00"), "g must be positive"),
+        (dss_parms(q=b"\xff"), "q must be positive"),
+        (long_tlv(0x31, b""), "p, q and g"),
+    ],
+)
+def test_dss_parms_shape_is_checked(parameters: bytes, text: str) -> None:
+    with pytest.raises(PublicKeyError, match=text):
+        parse_spki(dsa_spki(parameters))
+
+
+def test_dsa_public_key_is_one_der_integer_of_whole_octets() -> None:
+    with pytest.raises(PublicKeyError, match="unused"):
+        parse_spki(dsa_spki(b"", unused=1))
+    bad_tail = long_tlv(
+        0x30,
+        long_tlv(0x30, DSA_OID) + long_tlv(0x03, b"\x00" + long_tlv(0x02, C3_Y) + b"\x00"),
+    )
+    with pytest.raises(PublicKeyError, match="follow the DSAPublicKey"):
+        parse_spki(bad_tail)
+    not_an_integer = long_tlv(
+        0x30, long_tlv(0x30, DSA_OID) + long_tlv(0x03, b"\x00" + long_tlv(0x04, C3_Y))
+    )
+    with pytest.raises(PublicKeyError, match="INTEGER"):
+        parse_spki(not_an_integer)
+
+
+def test_parse_dsa_parameters_reads_a_node_on_its_own() -> None:
+    node, _ = decode(dss_parms(), der=True)
+    assert parse_dsa_parameters(node).q == int.from_bytes(C3_Q, "big")
+
+
+def test_dsa_key_agrees_with_cryptography() -> None:
+    pytest.importorskip("cryptography")
+    from cryptography.hazmat.primitives.asymmetric import dsa
+    from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+    # 1024 bits keeps parameter generation fast; the key is only ever parsed.
+    public = dsa.generate_private_key(key_size=1024).public_key()  # noqa: S505
+    der = public.public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
+    numbers = public.public_numbers()
+    info = parse_spki(der)
+    assert info.key == DsaPublicKey(
+        y=numbers.y,
+        parameters=DsaParameters(
+            p=numbers.parameter_numbers.p,
+            q=numbers.parameter_numbers.q,
+            g=numbers.parameter_numbers.g,
+        ),
+    )
