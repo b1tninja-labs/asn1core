@@ -43,7 +43,7 @@ from dataclasses import dataclass
 from .cert import Certificate
 from .der import check_bit_string, check_integer
 from .errors import CertificateError
-from .node import Node, decode
+from .node import Defect, Node, decode
 from .tag import Tag, TagClass
 
 __all__ = [
@@ -79,7 +79,39 @@ Range = tuple[int, int]
 
 
 class ResourceError(CertificateError):
-    """Well-formed DER, but not a canonical RFC 3779 resource extension."""
+    """Well-formed DER, but not a canonical RFC 3779 resource extension.
+
+    ``rule`` names the canonical-form rule when the fault is one a lenient read can report as data
+    (see `parse_ip_resources`); structural faults carry no rule and are never tolerated.
+    """
+
+    def __init__(self, message: str, *, offset: int | None = None, rule: str | None = None) -> None:
+        super().__init__(message, offset=offset)
+        self.rule = rule
+
+
+class _Sink:
+    """Where a canonical-form fault goes: raised when strict, kept as a `Defect` when lenient."""
+
+    def __init__(self, lenient: bool) -> None:
+        self.lenient = lenient
+        self.defects: list[Defect] = []
+
+    def fault(self, rule: str, message: str) -> None:
+        if not self.lenient:
+            raise ResourceError(message, rule=rule)
+        self.defects.append(Defect(rule=rule, message=message, offset=None))
+
+
+def _merge(ranges: list[Range]) -> tuple[Range, ...]:
+    """Sort and coalesce: the set a non-canonical list says, in the canonical spelling."""
+    out: list[Range] = []
+    for low, high in sorted(ranges):
+        if out and low <= out[-1][1] + 1:
+            out[-1] = (out[-1][0], max(out[-1][1], high))
+        else:
+            out.append((low, high))
+    return tuple(out)
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,6 +144,7 @@ class IPResources:
     """The decoded IPAddrBlocks extension; ``families`` is in the order they were encoded."""
 
     families: tuple[IPAddressFamily, ...]
+    defects: tuple[Defect, ...] = ()
 
     def family(self, afi: int, safi: int | None = None) -> IPAddressFamily | None:
         for fam in self.families:
@@ -134,6 +167,7 @@ class ASResources:
 
     asnum: ASResourceSet | None
     rdi: ASResourceSet | None
+    defects: tuple[Defect, ...] = ()
 
 
 def ranges_cover(outer: tuple[Range, ...], inner: tuple[Range, ...]) -> bool:
@@ -151,16 +185,16 @@ def ranges_cover(outer: tuple[Range, ...], inner: tuple[Range, ...]) -> bool:
     return True
 
 
-def ip_resources_of(cert: Certificate) -> IPResources | None:
+def ip_resources_of(cert: Certificate, *, lenient: bool = False) -> IPResources | None:
     """The certificate's IPAddrBlocks, or None when it has no such extension."""
     ext = cert.extension(ID_PE_IP_ADDR_BLOCKS)
-    return None if ext is None else parse_ip_resources(ext.value)
+    return None if ext is None else parse_ip_resources(ext.value, lenient=lenient)
 
 
-def as_resources_of(cert: Certificate) -> ASResources | None:
+def as_resources_of(cert: Certificate, *, lenient: bool = False) -> ASResources | None:
     """The certificate's ASIdentifiers, or None when it has no such extension."""
     ext = cert.extension(ID_PE_AUTONOMOUS_SYS_IDS)
-    return None if ext is None else parse_as_resources(ext.value)
+    return None if ext is None else parse_as_resources(ext.value, lenient=lenient)
 
 
 def _whole(value: bytes) -> Node:
@@ -170,8 +204,18 @@ def _whole(value: bytes) -> Node:
     return node
 
 
-def parse_ip_resources(value: bytes) -> IPResources:
+def parse_ip_resources(value: bytes, *, lenient: bool = False) -> IPResources:
     """Decode ``IPAddrBlocks`` (RFC 3779 section 2.2.3) from an extension's ``extnValue`` content.
+
+    ``lenient=True`` reads a certificate whose resource set breaks a *canonical-form* rule and
+    reports each break in ``IPResources.defects`` (rule names: ``family-order``,
+    ``family-duplicate``, ``ranges-unsorted-or-overlap``, ``ranges-contiguous``,
+    ``range-fits-prefix``, ``range-min-trailing-zero``, ``range-max-trailing-one``). The ranges
+    returned are then the *set* the extension states, sorted and coalesced, which is what an
+    inventory wants and what a path check must not trust without looking at ``defects``. Families
+    keep their encoded order. Structure (tags, element counts, bit counts, an unknown AFI, a range
+    whose min exceeds its max) and DER spelling are still refused: those are not a different
+    spelling of a set, they are not a set.
 
     Raises:
         ResourceError: the structure or a canonical-form rule above is violated.
@@ -180,6 +224,7 @@ def parse_ip_resources(value: bytes) -> IPResources:
     top = _whole(value)
     if top.tag != _SEQUENCE:
         raise ResourceError("IPAddrBlocks is not a SEQUENCE")
+    sink = _Sink(lenient)
     families: list[IPAddressFamily] = []
     previous: bytes | None = None
     for item in top.children:
@@ -194,11 +239,13 @@ def parse_ip_resources(value: bytes) -> IPResources:
         # Octet order with a shorter string first is exactly "an addressFamily without a SAFI
         # MUST precede one that contains an SAFI" (2.2.3.3), and bytes compare that way.
         if previous is not None and key <= previous:
-            raise ResourceError(
-                "IPAddressFamily entries are not strictly ascending by addressFamily"
-                if key != previous
-                else "two IPAddressFamily entries share one AFI/SAFI"
-            )
+            if key != previous:
+                sink.fault(
+                    "family-order",
+                    "IPAddressFamily entries are not strictly ascending by addressFamily",
+                )
+            else:
+                sink.fault("family-duplicate", "two IPAddressFamily entries share one AFI/SAFI")
         previous = key
         afi = int.from_bytes(key[:2], "big")
         if afi not in _WIDTH:
@@ -211,8 +258,9 @@ def parse_ip_resources(value: bytes) -> IPResources:
             continue
         if choice.tag != _SEQUENCE:
             raise ResourceError("ipAddressChoice is neither NULL nor a SEQUENCE")
-        families.append(IPAddressFamily(afi, safi, False, _ip_ranges(choice.children, _WIDTH[afi])))
-    return IPResources(tuple(families))
+        ranges = _ip_ranges(choice.children, _WIDTH[afi], sink)
+        families.append(IPAddressFamily(afi, safi, False, ranges))
+    return IPResources(tuple(families), tuple(sink.defects))
 
 
 def _bits(node: Node, width: int) -> tuple[int, int]:
@@ -226,7 +274,7 @@ def _bits(node: Node, width: int) -> tuple[int, int]:
     return int.from_bytes(data, "big") << (width - len(data) * 8) if data else 0, count
 
 
-def _ip_ranges(items: tuple[Node, ...], width: int) -> tuple[Range, ...]:
+def _ip_ranges(items: tuple[Node, ...], width: int, sink: _Sink) -> tuple[Range, ...]:
     out: list[Range] = []
     for item in items:
         if item.tag == _BIT_STRING:
@@ -238,36 +286,52 @@ def _ip_ranges(items: tuple[Node, ...], width: int) -> tuple[Range, ...]:
             low, low_count = _bits(item.children[0], width)
             high_value, high_count = _bits(item.children[1], width)
             if low_count and (low >> (width - low_count)) & 1 == 0:
-                raise ResourceError("range min ends in a zero bit that RFC 3779 2.2.3.9 strips")
+                sink.fault(
+                    "range-min-trailing-zero",
+                    "range min ends in a zero bit that RFC 3779 2.2.3.9 strips",
+                )
             if high_count and (high_value >> (width - high_count)) & 1:
-                raise ResourceError("range max ends in a one bit that RFC 3779 2.2.3.9 strips")
+                sink.fault(
+                    "range-max-trailing-one",
+                    "range max ends in a one bit that RFC 3779 2.2.3.9 strips",
+                )
             high = high_value | ((1 << (width - high_count)) - 1)
             if low > high:
                 raise ResourceError("range min is above its max")
             span = high - low + 1
             if span & (span - 1) == 0 and low % span == 0:
-                raise ResourceError(
-                    "a range that fits one prefix is encoded as a range (RFC 3779 2.2.3.7)"
+                sink.fault(
+                    "range-fits-prefix",
+                    "a range that fits one prefix is encoded as a range (RFC 3779 2.2.3.7)",
                 )
         else:
             raise ResourceError("IPAddressOrRange is neither a BIT STRING nor a SEQUENCE")
-        _append(out, low, high, "address")
-    return tuple(out)
+        _append(out, low, high, "address", sink)
+    return _merge(out) if sink.lenient else tuple(out)
 
 
-def _append(out: list[Range], low: int, high: int, what: str) -> None:
-    """Enforce sorted, non-overlapping, non-contiguous (RFC 3779 2.2.3.6 and 3.2.3.4)."""
+def _append(out: list[Range], low: int, high: int, what: str, sink: _Sink) -> None:
+    """Enforce sorted, non-overlapping, non-contiguous (RFC 3779 2.2.3.6 and 3.2.3.4).
+
+    Compared with the previous item only, as the RFC states the order; a lenient caller merges
+    the whole list afterwards, so a fault that is not adjacent still yields the right set.
+    """
     if out:
         previous_high = out[-1][1]
         if low <= previous_high:
-            raise ResourceError(f"{what} items are unsorted or overlap")
-        if low == previous_high + 1:
-            raise ResourceError(f"contiguous {what} items must be combined into one")
+            sink.fault("ranges-unsorted-or-overlap", f"{what} items are unsorted or overlap")
+        elif low == previous_high + 1:
+            sink.fault("ranges-contiguous", f"contiguous {what} items must be combined into one")
     out.append((low, high))
 
 
-def parse_as_resources(value: bytes) -> ASResources:
+def parse_as_resources(value: bytes, *, lenient: bool = False) -> ASResources:
     """Decode ``ASIdentifiers`` (RFC 3779 section 3.2.3) from an extension's ``extnValue`` content.
+
+    ``lenient=True`` behaves as for `parse_ip_resources`: ``ranges-unsorted-or-overlap``,
+    ``ranges-contiguous`` and ``asn-members-order`` (rdi before asnum) are reported in
+    ``ASResources.defects`` and the ranges are returned sorted and coalesced. A *repeated* member
+    stays an error, since there is no saying which of two statements is the certificate's.
 
     AS numbers are bounded to 0..4294967295, the range an RPKI AS number can take; the RFC types
     them as unbounded INTEGERs and a negative one is refused.
@@ -281,22 +345,25 @@ def parse_as_resources(value: bytes) -> ASResources:
         raise ResourceError("ASIdentifiers is not a SEQUENCE")
     if not top.children:
         raise ResourceError("ASIdentifiers carries neither asnum nor rdi")
+    sink = _Sink(lenient)
     slots: dict[int, ASResourceSet] = {}
     last_slot = -1
     for item in top.children:
         if item.tag not in (_ASNUM, _RDI):
             raise ResourceError("ASIdentifiers member is not [0] asnum or [1] rdi")
         slot = item.tag.number
+        if slot in slots:
+            raise ResourceError("ASIdentifiers members are repeated")
         if slot <= last_slot:
-            raise ResourceError("ASIdentifiers members are out of order or repeated")
+            sink.fault("asn-members-order", "ASIdentifiers members are out of order")
         last_slot = slot
         if len(item.children) != 1:
             raise ResourceError("an EXPLICIT tag wraps exactly one ASIdentifierChoice")
-        slots[slot] = _as_choice(item.children[0])
-    return ASResources(slots.get(0), slots.get(1))
+        slots[slot] = _as_choice(item.children[0], sink)
+    return ASResources(slots.get(0), slots.get(1), tuple(sink.defects))
 
 
-def _as_choice(node: Node) -> ASResourceSet:
+def _as_choice(node: Node, sink: _Sink) -> ASResourceSet:
     if node.tag == _NULL:
         if node.payload != b"":
             raise ResourceError("inherit NULL carries content")
@@ -315,8 +382,8 @@ def _as_choice(node: Node) -> ASResourceSet:
                 raise ResourceError("ASRange min is above its max")
         else:
             raise ResourceError("ASIdOrRange is neither an INTEGER nor a SEQUENCE")
-        _append(out, low, high, "AS number")
-    return ASResourceSet(False, tuple(out))
+        _append(out, low, high, "AS number", sink)
+    return ASResourceSet(False, _merge(out) if sink.lenient else tuple(out))
 
 
 def _asid(node: Node) -> int:

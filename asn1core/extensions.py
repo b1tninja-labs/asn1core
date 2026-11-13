@@ -1,0 +1,655 @@
+"""Typed decoders for X.509 extension values (RFC 5280 section 4.2.1), strict DER, no policy.
+
+`Extension.value` is the content of the extnValue OCTET STRING, raw. These functions turn it into
+what the RFC's ASN.1 says it is and refuse what is not that. They **never decide acceptability**:
+whether a CA certificate may omit basicConstraints, whether keyCertSign needs cA, whether a
+pathLenConstraint is meaningful: that is `pkix`'s, and each such rule is left visible as data.
+
+Every ASN.1 type here is from RFC 5280 Appendix A.2, the *implicitly tagged* module, read through
+rfclib on 2026-11-13. Implicit tagging has one trap that shapes these decoders: a tag applied to a
+CHOICE type is explicit anyway, which is why ``directoryName [4] Name`` and
+``distributionPoint [0] DistributionPointName`` hold an inner element while ``rfc822Name [1]`` does
+not.
+
+**Named bit strings (`dk.named-bits`).** X.690 (02/2021) 11.2.1 (each unused bit zero) is
+schema-free and `decode(der=True)` already enforces it. 11.2.2 (trailing zero bits removed) applies
+"where X.680 22.7 applies", that is, to a type defined with a NamedBitList, which only a schema
+knows, so `named_bits` enforces it for the types that have one here (KeyUsage, ReasonFlags). A value
+with no 1 bits is `03 01 00` (11.2.2 NOTE 2) and is *not* a DER violation; KeyUsage refuses it for a
+different reason, RFC 5280 section 4.2.1.3 ("at least one of the bits MUST be set to 1").
+
+**DEFAULT values** are refused when encoded (X.690 11.5): ``BasicConstraints.cA`` FALSE and
+``GeneralSubtree.minimum`` 0 must be absent in DER.
+
+What is not here: the SCT list and other extensions outside RFC 5280 (ctspy, shaken and the RFC 3779
+resources in `resources.py` decode their own), CRL-only extensions beyond ReasonFlags, and the
+legacy Netscape types.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from .cert import Extension
+from .der import check_bit_string
+from .errors import CertificateError
+from .name import parse_name
+from .node import Node, decode
+from .oid import decode_oid, parse_oid_string
+from .tag import Tag, TagClass
+
+__all__ = [
+    "AccessDescription",
+    "AuthorityKeyIdentifier",
+    "BasicConstraints",
+    "CertificatePolicies",
+    "DistributionPoint",
+    "ExtensionError",
+    "GeneralName",
+    "GeneralSubtree",
+    "KeyUsage",
+    "NameConstraints",
+    "PolicyConstraints",
+    "PolicyInformation",
+    "PolicyMapping",
+    "decode_extension",
+    "named_bits",
+    "parse_access_descriptions",
+    "parse_authority_key_identifier",
+    "parse_basic_constraints",
+    "parse_certificate_policies",
+    "parse_crl_distribution_points",
+    "parse_extended_key_usage",
+    "parse_general_names",
+    "parse_inhibit_any_policy",
+    "parse_key_usage",
+    "parse_name_constraints",
+    "parse_policy_constraints",
+    "parse_policy_mappings",
+    "parse_reason_flags",
+    "parse_subject_key_identifier",
+]
+
+_SEQUENCE = Tag(16, True, TagClass.universal)
+_INTEGER = Tag(2, False, TagClass.universal)
+_BOOLEAN = Tag(1, False, TagClass.universal)
+_OID = Tag(6, False, TagClass.universal)
+_OCTET_STRING = Tag(4, False, TagClass.universal)
+_BIT_STRING = Tag(3, False, TagClass.universal)
+
+
+def _ctx(number: int, constructed: bool) -> Tag:
+    return Tag(number, constructed, TagClass.context)
+
+
+class ExtensionError(CertificateError):
+    """Well-formed DER, but not the structure the extension's ASN.1 describes."""
+
+
+def _whole(value: bytes, what: str) -> Node:
+    node, end = decode(value, der=True)
+    if end != len(value):
+        raise ExtensionError(f"{len(value) - end} octet(s) follow the {what} value", offset=end)
+    return node
+
+
+def _sequence(node: Node, what: str) -> tuple[Node, ...]:
+    if node.tag != _SEQUENCE:
+        raise ExtensionError(f"{what} is a SEQUENCE, found tag {node.tag!r}")
+    return node.children
+
+
+def _sequence_of(node: Node, what: str) -> tuple[Node, ...]:
+    children = _sequence(node, what)
+    if not children:
+        raise ExtensionError(f"{what} is SIZE (1..MAX) and carries no element")
+    return children
+
+
+def _non_negative(node: Node, what: str) -> int:
+    if node.payload is None:
+        raise ExtensionError(f"{what} is a primitive INTEGER")
+    value = int.from_bytes(node.payload, "big", signed=True)
+    if value < 0:
+        raise ExtensionError(f"{what} is (0..MAX), found {value}")
+    return value
+
+
+def _implicit_integer(node: Node, what: str) -> int:
+    # An implicitly tagged INTEGER keeps INTEGER's content octets; DER minimality was already
+    # checked for universal INTEGER only, so check it here for the context-tagged form.
+    from .der import check_integer
+
+    if node.payload is None:
+        raise ExtensionError(f"{what} is a primitive INTEGER")
+    value = check_integer(node.payload)
+    if value < 0:
+        raise ExtensionError(f"{what} is (0..MAX), found {value}")
+    return value
+
+
+def _ia5(node: Node, what: str) -> str:
+    if node.payload is None:
+        raise ExtensionError(f"{what} is a primitive IA5String")
+    try:
+        return node.payload.decode("ascii")
+    except UnicodeDecodeError as exc:
+        raise ExtensionError(f"{what} holds octets outside IA5String (X.680 41)") from exc
+
+
+# ---- named bit strings --------------------------------------------------------------------
+
+
+def named_bits(node: Node, what: str) -> frozenset[int]:
+    """The set of asserted bit numbers of a NamedBitList BIT STRING, trailing zeros refused.
+
+    ``node`` is the BIT STRING (universal, or the context-tagged implicit form: only its content
+    octets are read). Bit 0 is the most significant bit of the first content octet (X.680 22.2).
+
+    Raises:
+        ExtensionError: not primitive, or a trailing 0 bit is present (X.690 11.2.2).
+    """
+    if node.payload is None:
+        raise ExtensionError(f"{what} is a primitive BIT STRING")
+    unused, data = check_bit_string(node.payload)
+    length = len(data) * 8 - unused
+    bits = frozenset(i for i in range(length) if data[i // 8] & (0x80 >> (i % 8)))
+    if length and (length - 1) not in bits:
+        raise ExtensionError(
+            f"{what} ends in a 0 bit; X.690 11.2.2 requires trailing zero bits removed "
+            "for a NamedBitList type"
+        )
+    return bits
+
+
+_KEY_USAGE_NAMES = (
+    "digitalSignature",
+    "nonRepudiation",
+    "keyEncipherment",
+    "dataEncipherment",
+    "keyAgreement",
+    "keyCertSign",
+    "cRLSign",
+    "encipherOnly",
+    "decipherOnly",
+)
+_REASON_NAMES = (
+    "unused",
+    "keyCompromise",
+    "cACompromise",
+    "affiliationChanged",
+    "superseded",
+    "cessationOfOperation",
+    "certificateHold",
+    "privilegeWithdrawn",
+    "aACompromise",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class KeyUsage:
+    """KeyUsage: ``bits`` holds the asserted bit numbers; bits past 8 are kept, not named."""
+
+    bits: frozenset[int]
+
+    def has(self, name: str) -> bool:
+        return _KEY_USAGE_NAMES.index(name) in self.bits
+
+    @property
+    def names(self) -> tuple[str, ...]:
+        return tuple(n for i, n in enumerate(_KEY_USAGE_NAMES) if i in self.bits)
+
+    @property
+    def digital_signature(self) -> bool:
+        return 0 in self.bits
+
+    @property
+    def key_cert_sign(self) -> bool:
+        return 5 in self.bits
+
+    @property
+    def crl_sign(self) -> bool:
+        return 6 in self.bits
+
+
+def parse_key_usage(value: bytes) -> KeyUsage:
+    """KeyUsage (RFC 5280 section 4.2.1.3).
+
+    Raises:
+        ExtensionError: not a BIT STRING, a trailing 0 bit (X.690 11.2.2), or no bit set
+            (RFC 5280 4.2.1.3: "at least one of the bits MUST be set to 1").
+    """
+    node = _whole(value, "KeyUsage")
+    if node.tag != _BIT_STRING:
+        raise ExtensionError(f"KeyUsage is a BIT STRING, found tag {node.tag!r}")
+    bits = named_bits(node, "KeyUsage")
+    if not bits:
+        raise ExtensionError("KeyUsage has no bit set to 1 (RFC 5280 4.2.1.3)")
+    return KeyUsage(bits)
+
+
+def parse_reason_flags(node: Node) -> frozenset[str]:
+    """ReasonFlags from a DistributionPoint ``reasons [1]`` node; names, ``unused`` included."""
+    bits = named_bits(node, "ReasonFlags")
+    return frozenset(_REASON_NAMES[i] if i < len(_REASON_NAMES) else f"bit{i}" for i in bits)
+
+
+# ---- basicConstraints and the small ones ------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class BasicConstraints:
+    """BasicConstraints. ``path_len`` None means absent (no limit, RFC 5280 4.2.1.9)."""
+
+    ca: bool
+    path_len: int | None
+
+
+def parse_basic_constraints(value: bytes) -> BasicConstraints:
+    """BasicConstraints (RFC 5280 section 4.2.1.9).
+
+    ``cA`` is BOOLEAN DEFAULT FALSE, so DER never writes FALSE: it is refused here. The pair
+    "pathLenConstraint without cA" decodes; refusing it is the caller's rule (4.2.1.9 final
+    paragraph).
+    """
+    children = list(_sequence(_whole(value, "BasicConstraints"), "BasicConstraints"))
+    ca = False
+    if children and children[0].tag == _BOOLEAN:
+        flag = children.pop(0)
+        if flag.payload != b"\xff":
+            raise ExtensionError("cA FALSE is the DEFAULT and DER omits it (X.690 11.5)")
+        ca = True
+    path_len = None
+    if children and children[0].tag == _INTEGER:
+        path_len = _non_negative(children.pop(0), "pathLenConstraint")
+    if children:
+        raise ExtensionError(f"unexpected element in BasicConstraints: tag {children[0].tag!r}")
+    return BasicConstraints(ca=ca, path_len=path_len)
+
+
+def parse_subject_key_identifier(value: bytes) -> bytes:
+    """SubjectKeyIdentifier: the KeyIdentifier OCTET STRING content (RFC 5280 4.2.1.2)."""
+    node = _whole(value, "SubjectKeyIdentifier")
+    if node.tag != _OCTET_STRING or node.payload is None:
+        raise ExtensionError(f"SubjectKeyIdentifier is an OCTET STRING, found tag {node.tag!r}")
+    return node.payload
+
+
+def parse_extended_key_usage(value: bytes) -> tuple[tuple[int, ...], ...]:
+    """ExtKeyUsageSyntax: ``SEQUENCE SIZE (1..MAX) OF KeyPurposeId`` (RFC 5280 4.2.1.12)."""
+    return _oid_list(
+        _sequence_of(_whole(value, "ExtKeyUsage"), "ExtKeyUsageSyntax"), "KeyPurposeId"
+    )
+
+
+def _oid_list(nodes: tuple[Node, ...], what: str) -> tuple[tuple[int, ...], ...]:
+    out: list[tuple[int, ...]] = []
+    for node in nodes:
+        if node.tag != _OID or node.payload is None:
+            raise ExtensionError(f"{what} is an OBJECT IDENTIFIER, found tag {node.tag!r}")
+        out.append(decode_oid(node.payload))
+    return tuple(out)
+
+
+def parse_inhibit_any_policy(value: bytes) -> int:
+    """InhibitAnyPolicy ::= SkipCerts, INTEGER (0..MAX) (RFC 5280 4.2.1.14)."""
+    node = _whole(value, "InhibitAnyPolicy")
+    if node.tag != _INTEGER:
+        raise ExtensionError(f"InhibitAnyPolicy is an INTEGER, found tag {node.tag!r}")
+    return _non_negative(node, "SkipCerts")
+
+
+# ---- GeneralName ------------------------------------------------------------------------
+
+_KINDS = {
+    0: "otherName",
+    1: "rfc822Name",
+    2: "dNSName",
+    3: "x400Address",
+    4: "directoryName",
+    5: "ediPartyName",
+    6: "uniformResourceIdentifier",
+    7: "iPAddress",
+    8: "registeredID",
+}
+
+
+@dataclass(frozen=True, slots=True)
+class GeneralName:
+    """One GeneralName. ``value`` depends on ``kind``:
+
+    * rfc822Name, dNSName, uniformResourceIdentifier: ``str`` (IA5, ASCII only);
+    * iPAddress: ``bytes`` as sent (4 or 16 octets, 8 or 32 in a name constraint);
+    * registeredID: OID tuple; directoryName: `Name`;
+    * otherName: ``(type_id, value_der)``, the value being the explicit ``[0]`` content's TLV;
+    * x400Address, ediPartyName: the stored element's ``raw`` bytes, not interpreted.
+    """
+
+    kind: str
+    value: object
+    raw: bytes
+
+
+def parse_general_names(
+    node: Node, what: str = "GeneralNames", *, constraint: bool = False, implicit: bool = False
+) -> tuple[GeneralName, ...]:
+    """``GeneralNames ::= SEQUENCE SIZE (1..MAX) OF GeneralName``.
+
+    ``implicit=True`` is for a field declared ``[n] GeneralNames`` in the implicitly tagged module
+    (authorityCertIssuer, fullName, cRLIssuer): the context tag replaces SEQUENCE's, so any
+    constructed node is accepted as the container.
+    """
+    if implicit:
+        if not node.tag.constructed:
+            raise ExtensionError(f"{what} is a constructed implicit SEQUENCE OF")
+        if not node.children:
+            raise ExtensionError(f"{what} is SIZE (1..MAX) and carries no element")
+        children = node.children
+    else:
+        children = _sequence_of(node, what)
+    return tuple(_general_name(child, constraint=constraint) for child in children)
+
+
+def _general_name(node: Node, *, constraint: bool = False) -> GeneralName:
+    tag = node.tag
+    if tag.tag_class != TagClass.context or tag.number not in _KINDS:
+        raise ExtensionError(f"not a GeneralName alternative: tag {tag!r}")
+    kind = _KINDS[tag.number]
+    n = tag.number
+    value: object
+    if n in (1, 2, 6):
+        if tag.constructed:
+            raise ExtensionError(f"{kind} is a primitive IA5String")
+        value = _ia5(node, kind)
+    elif n == 7:
+        if tag.constructed or node.payload is None:
+            raise ExtensionError("iPAddress is a primitive OCTET STRING")
+        allowed = (8, 32) if constraint else (4, 16)
+        if len(node.payload) not in allowed:
+            raise ExtensionError(
+                f"iPAddress is {len(node.payload)} octets, "
+                f"{' or '.join(map(str, allowed))} expected here (RFC 5280 4.2.1.6, 4.2.1.10)"
+            )
+        value = node.payload
+    elif n == 8:
+        if tag.constructed or node.payload is None:
+            raise ExtensionError("registeredID is a primitive OBJECT IDENTIFIER")
+        value = decode_oid(node.payload)
+    elif n == 4:
+        if not tag.constructed or len(node.children) != 1:
+            raise ExtensionError("directoryName is [4] EXPLICIT wrapping one Name")
+        value = parse_name(node.children[0])
+    elif n == 0:
+        if not tag.constructed or len(node.children) != 2:
+            raise ExtensionError("otherName is a SEQUENCE of type-id and [0] EXPLICIT value")
+        type_id, slot = node.children
+        if type_id.tag != _OID or type_id.payload is None:
+            raise ExtensionError("otherName type-id is an OBJECT IDENTIFIER")
+        if slot.tag != _ctx(0, True) or len(slot.children) != 1:
+            raise ExtensionError("otherName value is [0] EXPLICIT holding one element")
+        value = (decode_oid(type_id.payload), slot.children[0].raw)
+    else:  # 3 and 5: constructed, kept as they came
+        if not tag.constructed:
+            raise ExtensionError(f"{kind} is a constructed type")
+        value = node.raw
+    return GeneralName(kind=kind, value=value, raw=node.raw)
+
+
+# ---- authorityKeyIdentifier ---------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class AuthorityKeyIdentifier:
+    key_identifier: bytes | None
+    authority_cert_issuer: tuple[GeneralName, ...] | None
+    authority_cert_serial: int | None
+
+    @property
+    def issuer_and_serial_agree(self) -> bool:
+        """RFC 5280 Appendix A.2 comment: both present or both absent. Reported, not enforced."""
+        return (self.authority_cert_issuer is None) == (self.authority_cert_serial is None)
+
+
+def parse_authority_key_identifier(value: bytes) -> AuthorityKeyIdentifier:
+    """AuthorityKeyIdentifier (RFC 5280 4.2.1.1); the three fields are implicitly tagged."""
+    children = list(_sequence(_whole(value, "AuthorityKeyIdentifier"), "AuthorityKeyIdentifier"))
+    key_id: bytes | None = None
+    issuer: tuple[GeneralName, ...] | None = None
+    serial: int | None = None
+    if children and children[0].tag == _ctx(0, False):
+        key_id = children.pop(0).payload
+    if children and children[0].tag == _ctx(1, True):
+        issuer = parse_general_names(children.pop(0), "authorityCertIssuer", implicit=True)
+    if children and children[0].tag == _ctx(2, False):
+        serial = _implicit_integer(children.pop(0), "authorityCertSerialNumber")
+    if children:
+        raise ExtensionError(f"unexpected element in AuthorityKeyIdentifier: {children[0].tag!r}")
+    return AuthorityKeyIdentifier(key_id, issuer, serial)
+
+
+# ---- nameConstraints ----------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class GeneralSubtree:
+    base: GeneralName
+    minimum: int
+    maximum: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class NameConstraints:
+    """``permitted`` and ``excluded`` are None when the field is absent (not the same as empty)."""
+
+    permitted: tuple[GeneralSubtree, ...] | None
+    excluded: tuple[GeneralSubtree, ...] | None
+
+
+def parse_name_constraints(value: bytes) -> NameConstraints:
+    """NameConstraints (RFC 5280 4.2.1.10).
+
+    ``minimum`` is DEFAULT 0 and DER omits it, so an encoded 0 is refused. The profile rules
+    (minimum 0 and maximum absent, at least one subtree list) are the caller's.
+    """
+    children = list(_sequence(_whole(value, "NameConstraints"), "NameConstraints"))
+    permitted = excluded = None
+    if children and children[0].tag == _ctx(0, True):
+        permitted = _subtrees(children.pop(0), "permittedSubtrees")
+    if children and children[0].tag == _ctx(1, True):
+        excluded = _subtrees(children.pop(0), "excludedSubtrees")
+    if children:
+        raise ExtensionError(f"unexpected element in NameConstraints: {children[0].tag!r}")
+    return NameConstraints(permitted, excluded)
+
+
+def _subtrees(node: Node, what: str) -> tuple[GeneralSubtree, ...]:
+    out: list[GeneralSubtree] = []
+    if not node.children:
+        raise ExtensionError(f"{what} is SIZE (1..MAX) and carries no element")
+    for tree in node.children:
+        parts = list(_sequence(tree, "GeneralSubtree"))
+        if not parts:
+            raise ExtensionError("GeneralSubtree carries no base")
+        base = _general_name(parts.pop(0), constraint=True)
+        minimum, maximum = 0, None
+        if parts and parts[0].tag == _ctx(0, False):
+            minimum = _implicit_integer(parts.pop(0), "minimum")
+            if minimum == 0:
+                raise ExtensionError("minimum 0 is the DEFAULT and DER omits it (X.690 11.5)")
+        if parts and parts[0].tag == _ctx(1, False):
+            maximum = _implicit_integer(parts.pop(0), "maximum")
+        if parts:
+            raise ExtensionError(f"unexpected element in GeneralSubtree: {parts[0].tag!r}")
+        out.append(GeneralSubtree(base, minimum, maximum))
+    return tuple(out)
+
+
+# ---- policies -----------------------------------------------------------------------------
+
+ANY_POLICY = parse_oid_string("2.5.29.32.0")
+
+
+@dataclass(frozen=True, slots=True)
+class PolicyInformation:
+    """``qualifiers`` are ``(qualifier_oid, qualifier_der)`` pairs, the qualifier uninterpreted."""
+
+    policy: tuple[int, ...]
+    qualifiers: tuple[tuple[tuple[int, ...], bytes], ...]
+
+
+CertificatePolicies = tuple[PolicyInformation, ...]
+
+
+def parse_certificate_policies(value: bytes) -> CertificatePolicies:
+    """CertificatePolicies (RFC 5280 4.2.1.4). Duplicate policy OIDs are reported by the caller."""
+    out: list[PolicyInformation] = []
+    for info in _sequence_of(_whole(value, "CertificatePolicies"), "CertificatePolicies"):
+        parts = _sequence(info, "PolicyInformation")
+        if not parts or parts[0].tag != _OID or parts[0].payload is None:
+            raise ExtensionError("PolicyInformation starts with a policyIdentifier OID")
+        quals: list[tuple[tuple[int, ...], bytes]] = []
+        if len(parts) == 2:
+            for qual in _sequence_of(parts[1], "policyQualifiers"):
+                pair = _sequence(qual, "PolicyQualifierInfo")
+                if len(pair) != 2 or pair[0].tag != _OID or pair[0].payload is None:
+                    raise ExtensionError("PolicyQualifierInfo is { OID, qualifier }")
+                quals.append((decode_oid(pair[0].payload), pair[1].raw))
+        elif len(parts) != 1:
+            raise ExtensionError("PolicyInformation has one or two elements")
+        out.append(PolicyInformation(decode_oid(parts[0].payload), tuple(quals)))
+    return tuple(out)
+
+
+@dataclass(frozen=True, slots=True)
+class PolicyMapping:
+    issuer_domain_policy: tuple[int, ...]
+    subject_domain_policy: tuple[int, ...]
+
+
+def parse_policy_mappings(value: bytes) -> tuple[PolicyMapping, ...]:
+    """PolicyMappings (RFC 5280 4.2.1.5). anyPolicy in either position is the caller's refusal."""
+    out: list[PolicyMapping] = []
+    for pair in _sequence_of(_whole(value, "PolicyMappings"), "PolicyMappings"):
+        children = _sequence(pair, "PolicyMapping")
+        if len(children) != 2:
+            raise ExtensionError("a policy mapping is { issuerDomainPolicy, subjectDomainPolicy }")
+        issuer, subject = _oid_list(children, "CertPolicyId")
+        out.append(PolicyMapping(issuer, subject))
+    return tuple(out)
+
+
+@dataclass(frozen=True, slots=True)
+class PolicyConstraints:
+    require_explicit_policy: int | None
+    inhibit_policy_mapping: int | None
+
+
+def parse_policy_constraints(value: bytes) -> PolicyConstraints:
+    """PolicyConstraints (RFC 5280 4.2.1.11); both fields implicitly tagged SkipCerts."""
+    children = list(_sequence(_whole(value, "PolicyConstraints"), "PolicyConstraints"))
+    require = inhibit = None
+    if children and children[0].tag == _ctx(0, False):
+        require = _implicit_integer(children.pop(0), "requireExplicitPolicy")
+    if children and children[0].tag == _ctx(1, False):
+        inhibit = _implicit_integer(children.pop(0), "inhibitPolicyMapping")
+    if children:
+        raise ExtensionError(f"unexpected element in PolicyConstraints: {children[0].tag!r}")
+    return PolicyConstraints(require, inhibit)
+
+
+# ---- authorityInfoAccess and CRL distribution points -------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class AccessDescription:
+    method: tuple[int, ...]
+    location: GeneralName
+
+
+def parse_access_descriptions(value: bytes) -> tuple[AccessDescription, ...]:
+    """AuthorityInfoAccessSyntax and SubjectInfoAccessSyntax (RFC 5280 4.2.2.1, 4.2.2.2)."""
+    out: list[AccessDescription] = []
+    for item in _sequence_of(_whole(value, "AccessDescriptions"), "AccessDescriptions"):
+        pair = _sequence(item, "AccessDescription")
+        if len(pair) != 2 or pair[0].tag != _OID or pair[0].payload is None:
+            raise ExtensionError("AccessDescription is { accessMethod OID, accessLocation }")
+        out.append(AccessDescription(decode_oid(pair[0].payload), _general_name(pair[1])))
+    return tuple(out)
+
+
+@dataclass(frozen=True, slots=True)
+class DistributionPoint:
+    """``full_name`` and ``relative_name`` are the two DistributionPointName alternatives (at
+    most one is set); ``relative_name`` is the RelativeDistinguishedName's raw TLV rewritten as a
+    SET, kept as bytes because a lone RDN is not a `Name`."""
+
+    full_name: tuple[GeneralName, ...] | None
+    relative_name: bytes | None
+    reasons: frozenset[str] | None
+    crl_issuer: tuple[GeneralName, ...] | None
+
+
+def parse_crl_distribution_points(value: bytes) -> tuple[DistributionPoint, ...]:
+    """CRLDistributionPoints and FreshestCRL (RFC 5280 4.2.1.13, 5.2.6)."""
+    out: list[DistributionPoint] = []
+    for dp in _sequence_of(_whole(value, "CRLDistributionPoints"), "CRLDistributionPoints"):
+        parts = list(_sequence(dp, "DistributionPoint"))
+        full = rel = reasons = issuer = None
+        if parts and parts[0].tag == _ctx(0, True):
+            slot = parts.pop(0)
+            if len(slot.children) != 1:
+                raise ExtensionError("distributionPoint is [0] EXPLICIT holding one choice")
+            choice = slot.children[0]
+            if choice.tag == _ctx(0, True):
+                full = parse_general_names(choice, "fullName", implicit=True)
+            elif choice.tag == _ctx(1, True):
+                if not choice.children:
+                    raise ExtensionError("nameRelativeToCRLIssuer holds no attribute")
+                # implicit [1] over SET OF: re-tag as the SET it stands for
+                rel = b"\x31" + choice.raw[1:]
+            else:
+                raise ExtensionError(f"DistributionPointName alternative {choice.tag!r}")
+        if parts and parts[0].tag == _ctx(1, False):
+            reasons = parse_reason_flags(parts.pop(0))
+        if parts and parts[0].tag == _ctx(2, True):
+            issuer = parse_general_names(parts.pop(0), "cRLIssuer", implicit=True)
+        if parts:
+            raise ExtensionError(f"unexpected element in DistributionPoint: {parts[0].tag!r}")
+        out.append(DistributionPoint(full, rel, reasons, issuer))
+    return tuple(out)
+
+
+# ---- dispatch -----------------------------------------------------------------------------
+
+_DECODERS = {
+    parse_oid_string("2.5.29.14"): parse_subject_key_identifier,
+    parse_oid_string("2.5.29.15"): parse_key_usage,
+    parse_oid_string("2.5.29.17"): lambda v: parse_general_names(
+        _whole(v, "SubjectAltName"), "SubjectAltName"
+    ),
+    parse_oid_string("2.5.29.18"): lambda v: parse_general_names(
+        _whole(v, "IssuerAltName"), "IssuerAltName"
+    ),
+    parse_oid_string("2.5.29.19"): parse_basic_constraints,
+    parse_oid_string("2.5.29.30"): parse_name_constraints,
+    parse_oid_string("2.5.29.31"): parse_crl_distribution_points,
+    parse_oid_string("2.5.29.32"): parse_certificate_policies,
+    parse_oid_string("2.5.29.33"): parse_policy_mappings,
+    parse_oid_string("2.5.29.35"): parse_authority_key_identifier,
+    parse_oid_string("2.5.29.36"): parse_policy_constraints,
+    parse_oid_string("2.5.29.37"): parse_extended_key_usage,
+    parse_oid_string("2.5.29.46"): parse_crl_distribution_points,
+    parse_oid_string("2.5.29.54"): parse_inhibit_any_policy,
+    parse_oid_string("1.3.6.1.5.5.7.1.1"): parse_access_descriptions,
+    parse_oid_string("1.3.6.1.5.5.7.1.11"): parse_access_descriptions,
+}
+
+
+def decode_extension(ext: Extension) -> object | None:
+    """The typed value of ``ext``, or None for an extension this module has no decoder for.
+
+    Whether an unrecognised *critical* extension is acceptable is pkix's call, so None here is
+    "not decoded", never "fine".
+    """
+    decoder = _DECODERS.get(ext.oid)
+    return None if decoder is None else decoder(ext.value)

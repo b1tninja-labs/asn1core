@@ -34,6 +34,13 @@ __all__ = ["MAX_DEPTH", "Defect", "Node", "decode", "encode_der", "iter_defects"
 # wrong place to discover it, so the decoder counts depth and raises DepthExceeded.
 MAX_DEPTH = 64
 
+# X.690 10.2 names bitstring, octetstring and the restricted character string types: UTF8String (12),
+# NumericString, PrintableString, TeletexString, VideotexString, IA5String (18-22), GraphicString,
+# VisibleString, GeneralString, UniversalString (25-28) and BMPString (30). Tag 29 is the unrestricted
+# CHARACTER STRING, a SEQUENCE-like type with no string form. ObjectDescriptor (7) is left out: it is a
+# tagged GraphicString whose own clause does not say, so refusing it would be a guess.
+_STRING_TAGS = frozenset({3, 4, 12, 18, 19, 20, 21, 22, 25, 26, 27, 28, 30})
+
 
 @dataclass(frozen=True, slots=True)
 class Defect:
@@ -174,6 +181,16 @@ def _parse(
         check_length_canonical(length_octets, length, offset=after_tag)
 
     if tag.constructed:
+        if der and tag.is_universal() and tag.number in _STRING_TAGS:
+            # X.690 (02/2021) 10.2: for bitstring, octetstring and restricted character string
+            # types the constructed form shall not be used. A definite-length constructed OCTET
+            # STRING is legal BER (8.7.3) and the one place this check was missing: the same value
+            # then had two encodings, and a signature over one does not cover the other.
+            raise DerViolation(
+                f"constructed encoding of universal string type {tag.number} (X.690 10.2)",
+                rule="constructed-string",
+                offset=offset,
+            )
         children, cursor = _children_definite(
             buffer,
             content_start,

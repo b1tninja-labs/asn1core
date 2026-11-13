@@ -305,7 +305,7 @@ def test_as_number_extremes() -> None:
     [
         (seq(), "neither asnum nor rdi"),
         (seq(tlv(0xA1, NULL), tlv(0xA0, NULL)), "out of order"),
-        (seq(tlv(0xA0, NULL), tlv(0xA0, NULL)), "out of order or repeated"),
+        (seq(tlv(0xA0, NULL), tlv(0xA0, NULL)), "repeated"),
         (asnum(asid(42), asid(42)), "unsorted or overlap"),
         (asnum(asid(42), asid(43)), "must be combined"),
         (asnum(asid(43), asid(42)), "unsorted or overlap"),
@@ -337,3 +337,78 @@ def test_ranges_cover() -> None:
     assert not ranges_cover(outer, ((15, 31),))  # spans the gap
     assert not ranges_cover(outer, ((41, 41),))
     assert not ranges_cover((), ((1, 1),))
+
+
+# ---- the lenient read ------------------------------------------------------------------------
+
+
+def rules(res: object) -> list[str]:
+    return [d.rule for d in res.defects]  # type: ignore[attr-defined]
+
+
+def test_lenient_read_of_canonical_input_equals_the_strict_read() -> None:
+    for sample in (APPENDIX_B1, APPENDIX_B2):
+        strict = parse_ip_resources(sample)
+        lenient = parse_ip_resources(sample, lenient=True)
+        assert lenient == strict
+        assert lenient.defects == ()
+    assert parse_as_resources(APPENDIX_C, lenient=True) == parse_as_resources(APPENDIX_C)
+
+
+def test_lenient_ip_read_reports_unsorted_and_overlapping_items_and_returns_the_set() -> None:
+    # 11.0.0.0/8 listed before 10.0.0.0/8, then 10.0.0.0/8 again: unsorted, then overlapping
+    eleven, ten = bs("00001011"), bs("00001010")
+    value = v4(eleven, ten, ten)
+    with pytest.raises(ResourceError, match="unsorted or overlap") as strict:
+        parse_ip_resources(value)
+    assert strict.value.rule == "ranges-unsorted-or-overlap"
+    res = parse_ip_resources(value, lenient=True)
+    assert rules(res) == ["ranges-unsorted-or-overlap", "ranges-unsorted-or-overlap"]
+    (fam,) = res.families
+    assert fam.ranges == ((ip(10, 0, 0, 0), ip(11, 255, 255, 255)),)  # adjacent /8s coalesce
+
+
+def test_lenient_ip_read_reports_a_range_that_should_be_a_prefix() -> None:
+    res = parse_ip_resources(v4(rng("", "0")), lenient=True)
+    assert rules(res) == ["range-fits-prefix"]
+    assert res.families[0].ranges == ((0, 2**31 - 1),)
+
+
+def test_lenient_ip_read_reports_family_order_and_duplicates() -> None:
+    v6 = family(V6, bs("1"))
+    first = family(V4_UNICAST, bs("00001010"))
+    out_of_order = parse_ip_resources(blocks(v6, first), lenient=True)
+    assert rules(out_of_order) == ["family-order"]
+    assert [f.afi for f in out_of_order.families] == [2, 1]  # encoded order is kept
+    duplicate = parse_ip_resources(blocks(first, first), lenient=True)
+    assert rules(duplicate) == ["family-duplicate"]
+
+
+def test_lenient_as_read_reports_and_merges() -> None:
+    res = parse_as_resources(asnum(asid(20), asid(10), as_range(11, 15)), lenient=True)
+    assert rules(res) == ["ranges-unsorted-or-overlap", "ranges-contiguous"]
+    assert res.asnum == ASResourceSet(False, ((10, 15), (20, 20)))
+    swapped = parse_as_resources(seq(tlv(0xA1, NULL), tlv(0xA0, NULL)), lenient=True)
+    assert rules(swapped) == ["asn-members-order"]
+    assert swapped.asnum == ASResourceSet(True, ())
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        v4(rng("11", "10")),  # min above max: not a set
+        v4(bs("1" * 33)),  # more bits than the family has
+        v4(tlv(0x04, b"\x00")),  # not an address item at all
+        blocks(family(tlv(0x04, bytes.fromhex("0009")), bs("1"))),  # AFI this layer cannot size
+    ],
+)
+def test_lenient_ip_read_still_refuses_what_is_not_a_set(value: bytes) -> None:
+    with pytest.raises(ResourceError):
+        parse_ip_resources(value, lenient=True)
+
+
+def test_lenient_read_still_refuses_non_der_and_repeated_as_members() -> None:
+    with pytest.raises(Asn1Error):
+        parse_ip_resources(bytes.fromhex("3080") + b"\x00\x00", lenient=True)
+    with pytest.raises(ResourceError, match="repeated"):
+        parse_as_resources(seq(tlv(0xA0, NULL), tlv(0xA0, NULL)), lenient=True)

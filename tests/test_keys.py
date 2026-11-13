@@ -1,0 +1,179 @@
+"""dk.spki-key: AlgorithmIdentifier and SubjectPublicKeyInfo contents.
+
+Vectors are hand-assembled from the encoding rules (the helper below is test-only and does not
+touch asn1core), except the RFC 8410 section 4 example, which is the specification's own, and the
+two fixture certificates, which are cross-checked against `cryptography` when it is installed.
+"""
+
+from __future__ import annotations
+
+import base64
+from pathlib import Path
+
+import pytest
+
+from asn1core import parse_certificate
+from asn1core.keys import (
+    ID_ED25519,
+    ID_RSA_ENCRYPTION,
+    EcPublicKey,
+    OkpPublicKey,
+    PublicKeyError,
+    RsaPublicKey,
+    UnknownKey,
+    parse_spki,
+)
+
+FIXTURES = Path(__file__).parent / "fixtures"
+
+
+def tlv(tag: int, content: bytes) -> bytes:
+    assert len(content) < 0x80 or len(content) < 0x100
+    head = bytes([tag, len(content)]) if len(content) < 0x80 else bytes([tag, 0x81, len(content)])
+    return head + content
+
+
+def oid(dotted_body: str) -> bytes:
+    """Content octets of an OID given as hex, so the test never calls encode_oid."""
+    return tlv(0x06, bytes.fromhex(dotted_body))
+
+
+NULL = bytes.fromhex("0500")
+RSA_OID = oid("2a864886f70d010101")
+EC_OID = oid("2a8648ce3d0201")
+P256 = oid("2a8648ce3d030107")
+ED25519 = oid("2b6570")
+
+
+def spki(algorithm_content: bytes, key: bytes, unused: int = 0) -> bytes:
+    return tlv(0x30, tlv(0x30, algorithm_content) + tlv(0x03, bytes([unused]) + key))
+
+
+def rsa_key(n: bytes, e: bytes) -> bytes:
+    return tlv(0x30, tlv(0x02, n) + tlv(0x02, e))
+
+
+def test_rfc_8410_section_4_example_is_an_ed25519_key() -> None:
+    der = base64.b64decode("MCowBQYDK2VwAyEAGb9ECWmEzf6FQbrBZ9w7lshQhqowtrbLDFw4rXAxZuE=")
+    info = parse_spki(der)
+    assert info.algorithm.oid == ID_ED25519
+    assert not info.algorithm.parameters_present
+    assert isinstance(info.key, OkpPublicKey)
+    assert info.key.key.hex() == "19bf44096984cdfe8541bac167dc3b96c85086aa30b6b6cb0c5c38ad703166e1"
+    assert info.raw == der
+
+
+def test_ed25519_with_null_parameters_is_refused() -> None:
+    with pytest.raises(PublicKeyError, match="MUST be absent"):
+        parse_spki(spki(ED25519 + NULL, bytes(32)))
+
+
+def test_ed25519_of_the_wrong_length_is_refused() -> None:
+    with pytest.raises(PublicKeyError, match="expected 32"):
+        parse_spki(spki(ED25519, bytes(31)))
+
+
+def test_rsa_reads_modulus_and_exponent() -> None:
+    n = bytes.fromhex("00c5" + "11" * 30)
+    info = parse_spki(spki(RSA_OID + NULL, rsa_key(n, bytes.fromhex("010001"))))
+    assert info.algorithm.oid == ID_RSA_ENCRYPTION
+    assert info.algorithm.parameters_null
+    assert info.key == RsaPublicKey(modulus=int.from_bytes(n, "big"), public_exponent=65537)
+
+
+def test_rsa_without_null_parameters_is_refused_and_absent_is_not_null() -> None:
+    key = rsa_key(bytes.fromhex("00c5"), bytes.fromhex("03"))
+    with pytest.raises(PublicKeyError, match="absent"):
+        parse_spki(spki(RSA_OID, key))
+    ok = parse_spki(spki(RSA_OID + NULL, key))
+    assert ok.algorithm.parameters_present
+    ed = parse_spki(spki(ED25519, bytes(32)))
+    assert not ed.algorithm.parameters_present
+
+
+def test_rsa_rejects_non_positive_and_trailing_content() -> None:
+    with pytest.raises(PublicKeyError, match="positive"):
+        parse_spki(spki(RSA_OID + NULL, rsa_key(bytes.fromhex("80"), bytes.fromhex("03"))))
+    good = rsa_key(bytes.fromhex("00c5"), bytes.fromhex("03"))
+    with pytest.raises(PublicKeyError, match="follow the RSAPublicKey"):
+        parse_spki(spki(RSA_OID + NULL, good + b"\x00"))
+
+
+def test_rsa_pss_parameters_are_optional_and_kept_undecoded() -> None:
+    pss = oid("2a864886f70d01010a")
+    key = rsa_key(bytes.fromhex("00c5"), bytes.fromhex("03"))
+    assert isinstance(parse_spki(spki(pss, key)).key, RsaPublicKey)
+    with_params = parse_spki(spki(pss + tlv(0x30, b""), key))
+    assert with_params.algorithm.parameters is not None
+    assert with_params.algorithm.parameters.raw == bytes.fromhex("3000")
+
+
+def test_ec_named_curve_point_is_returned_as_sent() -> None:
+    point = b"\x04" + bytes(range(64))
+    info = parse_spki(spki(EC_OID + P256, point))
+    assert info.key == EcPublicKey(curve=(1, 2, 840, 10045, 3, 1, 7), point=point)
+    assert isinstance(info.key, EcPublicKey)
+    assert not info.key.compressed
+    squeezed = parse_spki(spki(EC_OID + P256, b"\x02" + bytes(32))).key
+    assert isinstance(squeezed, EcPublicKey)
+    assert squeezed.compressed
+
+
+@pytest.mark.parametrize(
+    ("parameters", "text"),
+    [(b"", "MUST be present"), (NULL, "implicitCurve"), (tlv(0x30, b""), "specifiedCurve")],
+)
+def test_ec_parameters_other_than_named_curve_are_refused(parameters: bytes, text: str) -> None:
+    with pytest.raises(PublicKeyError, match=text):
+        parse_spki(spki(EC_OID + parameters, b"\x04" + bytes(64)))
+
+
+@pytest.mark.parametrize("first", [0x00, 0x05, 0x06, 0x07])
+def test_ec_hybrid_and_unknown_point_forms_are_refused(first: int) -> None:
+    with pytest.raises(PublicKeyError, match="first octet"):
+        parse_spki(spki(EC_OID + P256, bytes([first]) + bytes(64)))
+
+
+def test_ec_point_length_is_checked_for_p256() -> None:
+    with pytest.raises(PublicKeyError, match="expected 65"):
+        parse_spki(spki(EC_OID + P256, b"\x04" + bytes(63)))
+
+
+def test_key_with_unused_bits_is_refused() -> None:
+    with pytest.raises(PublicKeyError, match="unused"):
+        parse_spki(spki(ED25519, bytes(31) + b"\x00", unused=1))
+
+
+def test_unknown_algorithm_is_kept_not_guessed() -> None:
+    info = parse_spki(spki(oid("2a03") + NULL, b"\x01\x02"))
+    assert info.key == UnknownKey(key_bits=b"\x01\x02", unused_bits=0)
+    assert info.algorithm.dotted == "1.2.3"
+
+
+def test_structure_errors_are_named() -> None:
+    with pytest.raises(PublicKeyError):
+        parse_spki(tlv(0x30, tlv(0x30, RSA_OID)))  # one element only
+    with pytest.raises(PublicKeyError):
+        parse_spki(spki(RSA_OID + NULL, b"") + b"\x00")
+
+
+@pytest.mark.parametrize("name", ["root-rsa.der", "root-ecdsa.der"])
+def test_fixture_certificates_agree_with_cryptography(name: str) -> None:
+    pytest.importorskip("cryptography")
+    from cryptography import x509
+    from cryptography.hazmat.primitives.asymmetric import ec, rsa
+
+    der = (FIXTURES / name).read_bytes()
+    info = parse_spki(parse_certificate(der).subject_public_key_info)
+    theirs = x509.load_der_x509_certificate(der).public_key()
+    if isinstance(theirs, rsa.RSAPublicKey):
+        numbers = theirs.public_numbers()
+        assert info.key == RsaPublicKey(modulus=numbers.n, public_exponent=numbers.e)
+    else:
+        assert isinstance(theirs, ec.EllipticCurvePublicKey)
+        assert isinstance(info.key, EcPublicKey)
+        point = theirs.public_numbers()
+        assert info.key.point[0] == 4
+        size = (len(info.key.point) - 1) // 2
+        assert int.from_bytes(info.key.point[1 : 1 + size], "big") == point.x
+        assert int.from_bytes(info.key.point[1 + size :], "big") == point.y
