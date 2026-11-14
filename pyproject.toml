@@ -11,7 +11,7 @@ dynamic = ["version"]
 description = "ASN.1 BER and DER codec that keeps the original TLV octets, so a signature can be verified over the bytes it was made over"
 readme = "README.md"
 license = "Apache-2.0"
-requires-python = ">3.12"
+requires-python = ">=3.12"
 authors = [{ name = "Justin Capella" }]
 keywords = ["asn1", "ber", "der", "x690", "x509", "certificate", "tlv", "parser"]
 classifiers = [
@@ -37,6 +37,9 @@ dev = [
   "pytest",
   "pytest-cov",
   "hypothesis",
+  # Test-only: the builder tests sign with it and read the results back through it as an
+  # independent implementation. Never a runtime dependency (AGENTS.md invariant 6).
+  "cryptography",
   "ruff",
   "mypy",
   # tools/check_dist.py cannot assert a wheel contains what the docs promise without
