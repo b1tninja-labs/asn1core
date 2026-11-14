@@ -27,7 +27,7 @@ RFC3417_EXAMPLE = bytes.fromhex(
     "300d06092b06010201041601040500".replace(" ", "")
 )
 
-SNMP = BerRestrictions(definite_only=True, primitive_strings=True)
+SNMP = BerRestrictions(definite_only=True, primitive_strings=True, primitive_simple_types=True)
 
 
 def test_rfc3417_example_decodes_with_its_long_form_length() -> None:
@@ -94,3 +94,22 @@ def test_application_tagged_values_of_rfc3416_round_trip() -> None:
         node, _ = decode(encoded, restrictions=SNMP)
         assert node.tag.tag_class is TagClass.application
         assert int.from_bytes(node.payload or b"", "big", signed=True) == value
+
+
+def test_constructed_integer_and_oid_are_refused_when_simple_types_are_primitive() -> None:
+    """RFC 3417 section 8 (2): the primitive form is used for INTEGER, OCTET STRING and OBJECT
+    IDENTIFIER (row ``dk.restricted-ber-simple-types``). RFC 4511 section 5.1 bars only OCTET STRING."""
+    simple = BerRestrictions(primitive_simple_types=True)
+    constructed_integer = bytes.fromhex("22030201 01".replace(" ", ""))
+    constructed_oid = bytes.fromhex("2605 0603 2b0601".replace(" ", ""))
+    for encoded in (constructed_integer, constructed_oid):
+        assert decode(encoded)[0].constructed  # legal BER
+        with pytest.raises(RestrictionViolation) as caught:
+            decode(encoded, restrictions=simple)
+        assert caught.value.rule == "constructed-simple-type"
+        with pytest.raises(RestrictionViolation):
+            decode(bytes([0x30, len(encoded)]) + encoded, restrictions=simple)  # nested
+    primitive = bytes.fromhex("020101") + bytes.fromhex("06032b0601")
+    assert decode(bytes([0x30, len(primitive)]) + primitive, restrictions=simple)
+    # Each flag is independent: strings are untouched by the simple-types flag.
+    assert decode(bytes.fromhex("24020400"), restrictions=simple)

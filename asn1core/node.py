@@ -82,9 +82,12 @@ class BerRestrictions:
     """Restrictions a protocol places on BER that are neither BER's nor DER's.
 
     ``definite_only`` refuses the indefinite length form; ``primitive_strings`` refuses the constructed
-    form of the universal string types (the set X.690 10.2 names for DER). Both are what RFC 3417
-    section 8 (1)-(2) requires of every SNMP message, and RFC 4511 section 5.1 of LDAP, while a long-form
-    length with more octets than needed stays legal (the RFC 3417 section 8.1 example uses one).
+    form of the universal string types (the set X.690 10.2 names for DER); ``primitive_simple_types``
+    refuses the constructed form of INTEGER and OBJECT IDENTIFIER. RFC 3417 section 8 (1)-(2) requires
+    the definite form and the primitive form of INTEGER, OCTET STRING and OBJECT IDENTIFIER in every SNMP
+    message, so SNMP sets all three. RFC 4511 section 5.1 (LDAP) bars the indefinite form and a
+    constructed OCTET STRING only. A long-form length with more octets than needed stays legal (the
+    RFC 3417 section 8.1 example uses one).
 
     Only universal tags can be checked without a schema. An implicitly tagged OCTET STRING, such as
     SNMP's ``[APPLICATION 0] IMPLICIT OCTET STRING``, sent constructed is the caller's to refuse.
@@ -93,6 +96,7 @@ class BerRestrictions:
 
     definite_only: bool = False
     primitive_strings: bool = False
+    primitive_simple_types: bool = False
 
 
 _NO_RESTRICTIONS = BerRestrictions()
@@ -117,6 +121,8 @@ _STRING_TAGS = frozenset({3, 4, 12, 18, 19, 20, 21, 22, 25, 26, 27, 28, 30})
 # Universal string types whose values are checked against an X.680 alphabet (PrintableString and
 # the alphabets of `der.RESTRICTED_ALPHABETS`).
 _ALPHABET_TAGS = frozenset({18, 19, 22, 26})
+# The simple types RFC 3417 section 8 (2) names besides OCTET STRING: INTEGER and OBJECT IDENTIFIER.
+_SIMPLE_TAGS = frozenset({2, 6})
 
 
 @dataclass(frozen=True, slots=True)
@@ -255,6 +261,18 @@ def _parse(
         raise DecodeError("UNIVERSAL 0 (end-of-contents) is not an element", offset=offset)
     length, content_start = decode_length(buffer, after_tag)
     length_octets = buffer[after_tag:content_start]
+    if (
+        restrictions.primitive_simple_types
+        and tag.constructed
+        and tag.is_universal()
+        and tag.number in _SIMPLE_TAGS
+    ):
+        raise RestrictionViolation(
+            f"constructed encoding of universal simple type {tag.number} is refused by the "
+            "caller's restrictions",
+            rule="constructed-simple-type",
+            offset=offset,
+        )
     if (
         restrictions.primitive_strings
         and tag.constructed
