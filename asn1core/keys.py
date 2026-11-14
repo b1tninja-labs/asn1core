@@ -72,10 +72,12 @@ __all__ = [
     "PublicKey",
     "PublicKeyError",
     "RsaPublicKey",
+    "SignatureValueError",
     "SubjectPublicKeyInfo",
     "UnknownKey",
     "parse_algorithm_identifier",
     "parse_dsa_parameters",
+    "parse_ecdsa_signature",
     "parse_spki",
 ]
 
@@ -279,6 +281,35 @@ def _read_key(algorithm: AlgorithmIdentifier, unused: int, data: bytes, *, der: 
 def _whole_octets(unused: int, what: str) -> None:
     if unused:
         raise PublicKeyError(f"{what} is a whole number of octets, BIT STRING has {unused} unused")
+
+
+class SignatureValueError(CertificateError):
+    """Well-formed DER that is not the signature structure the algorithm defines."""
+
+
+def parse_ecdsa_signature(buffer: bytes) -> tuple[int, int]:
+    """``(r, s)`` from a DER ``Ecdsa-Sig-Value ::= SEQUENCE { r INTEGER, s INTEGER }`` (RFC 3279 2.2.3).
+
+    The same structure is the ECDSA signature body of TLS 1.2 ``digitally-signed`` (RFC 4492 5.4,
+    unchanged in RFC 8422 5.4), which is how CT signs SCTs and tree heads. Read strictly as DER: a
+    padded INTEGER or a long-form length raises `DerViolation`, and a wrong shape, a trailing octet or
+    a value below 1 raises `SignatureValueError`. Whether ``r`` and ``s`` are below the curve order is
+    the verifier's check (``sigwire[verify]``), which takes these integers.
+    """
+    node, end = decode(buffer, der=True)
+    if end != len(buffer):
+        raise SignatureValueError(f"{len(buffer) - end} octet(s) follow the Ecdsa-Sig-Value")
+    if node.tag != _SEQUENCE or len(node.children) != 2:
+        raise SignatureValueError("Ecdsa-Sig-Value is a SEQUENCE of exactly r and s")
+    values: list[int] = []
+    for child, name in zip(node.children, ("r", "s"), strict=True):
+        if child.tag != _INTEGER or child.payload is None:
+            raise SignatureValueError(f"{name} is an INTEGER, found tag {child.tag!r}")
+        value = int.from_bytes(child.payload, "big", signed=True)
+        if value < 1:
+            raise SignatureValueError(f"{name} must be at least 1, found {value}")
+        values.append(value)
+    return values[0], values[1]
 
 
 def _read_rsa(data: bytes, *, der: bool) -> RsaPublicKey:

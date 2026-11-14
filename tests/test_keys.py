@@ -317,3 +317,38 @@ def test_dsa_key_agrees_with_cryptography() -> None:
             g=numbers.parameter_numbers.g,
         ),
     )
+
+
+def test_ecdsa_signature_reads_r_and_s_strictly() -> None:
+    """RFC 3279 2.2.3: ``Ecdsa-Sig-Value ::= SEQUENCE { r INTEGER, s INTEGER }``, read from DER.
+
+    The independent reader is `cryptography`'s ``decode_dss_signature``; the refusals are DER's
+    (X.690 8.3.2, 10.1) and the structure's, never a repair.
+    """
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+
+    from asn1core import DerViolation
+    from asn1core.keys import SignatureValueError, parse_ecdsa_signature
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    for message in (b"a", b"b", b"c", b"d"):
+        signature = key.sign(message, ec.ECDSA(hashes.SHA256()))
+        assert parse_ecdsa_signature(signature) == decode_dss_signature(signature)
+
+    assert parse_ecdsa_signature(bytes.fromhex("3006020101020102")) == (1, 2)
+    refused_by_shape = [
+        "300602010102010200",  # trailing octet after the SEQUENCE
+        "3003020101",  # one INTEGER
+        "3009020101020102020103",  # three INTEGERs
+        "3006020100020102",  # r = 0
+        "30060201010201ff",  # s = -1
+        "3006040101020102",  # r is an OCTET STRING
+    ]
+    for hexed in refused_by_shape:
+        with pytest.raises(SignatureValueError):
+            parse_ecdsa_signature(bytes.fromhex(hexed))
+    for hexed in ("300702020001020102", "30810602010102010 2".replace(" ", "")):
+        with pytest.raises(DerViolation):  # padded INTEGER; long-form length for 6
+            parse_ecdsa_signature(bytes.fromhex(hexed))
