@@ -54,6 +54,7 @@ from .tag import Tag, TagClass
 from .time import check_generalized_time
 
 __all__ = [
+    "ID_PE_TN_AUTH_LIST",
     "ID_QT_CPS",
     "ID_QT_UNOTICE",
     "AccessDescription",
@@ -74,6 +75,10 @@ __all__ = [
     "PolicyInformation",
     "PolicyMapping",
     "PrivateKeyUsagePeriod",
+    "ServiceProviderCode",
+    "TelephoneNumber",
+    "TelephoneNumberRange",
+    "TnEntry",
     "UserNotice",
     "decode_extension",
     "distribution_point_names",
@@ -102,6 +107,7 @@ __all__ = [
     "parse_sct_list",
     "parse_subject_directory_attributes",
     "parse_subject_key_identifier",
+    "parse_tn_auth_list",
     "parse_user_notice",
 ]
 
@@ -1071,6 +1077,106 @@ def parse_ct_poison(value: bytes) -> bool:
     return True
 
 
+# ---- TNAuthorizationList (RFC 8226) -------------------------------------------------------
+
+ID_PE_TN_AUTH_LIST = (1, 3, 6, 1, 5, 5, 7, 1, 26)
+"""``id-pe-TNAuthList ::= { id-pe 26 }``, RFC 8226 section 9 paragraph 4. Non-critical (section 9 paragraph 1)."""
+
+_TN_ALPHABET = frozenset("0123456789#*")
+
+
+@dataclass(frozen=True)
+class ServiceProviderCode:
+    """``spc [0] ServiceProviderCode``, ``ServiceProviderCode ::= IA5String`` (RFC 8226 Appendix A).
+
+    No size or alphabet constraint: an OCN, SPID or other identifier, kept as the text it is.
+    """
+
+    code: str
+
+
+@dataclass(frozen=True)
+class TelephoneNumber:
+    """``one [2] TelephoneNumber``, ``IA5String (SIZE (1..15)) (FROM ("0123456789#*"))`` (RFC 8226 section 9)."""
+
+    number: str
+
+
+@dataclass(frozen=True)
+class TelephoneNumberRange:
+    """``range [1] TelephoneNumberRange`` (RFC 8226 section 9 paragraphs 10 and 14).
+
+    ``lengthens`` reports the paragraph 14 rule as data, never as a refusal, because it binds the CA:
+    True when ``start + count`` is not less than ``10**len(start)`` (the range would grow the number,
+    for example start 10 with count 91), False when it is, and None when the rule does not apply
+    because ``start`` contains ``*`` or ``#``. ``additions`` counts trailing SEQUENCE elements past
+    ``count``: the type carries an extension marker (``...``), so an addition from a later version is
+    skipped rather than refused, and not interpreted.
+    """
+
+    start: str
+    count: int
+    lengthens: bool | None
+    additions: int = 0
+
+
+TnEntry = ServiceProviderCode | TelephoneNumberRange | TelephoneNumber
+
+
+def _explicit(node: Node, number: int, what: str) -> Node:
+    # The module is DEFINITIONS EXPLICIT TAGS (RFC 8226 Appendix A), so every alternative is a
+    # constructed wrapper around exactly one inner element; a primitive [n] is the implicit form.
+    if node.tag != _ctx(number, True) or len(node.children) != 1:
+        raise ExtensionError(f"{what} is an explicit [{number}] wrapper around one element")
+    return node.children[0]
+
+
+def _telephone_number(node: Node, what: str) -> str:
+    if node.tag != Tag(22, False, TagClass.universal):
+        raise ExtensionError(f"{what} is a primitive IA5String, found tag {node.tag!r}")
+    text = _ia5(node, what)
+    if not 1 <= len(text) <= 15:
+        raise ExtensionError(f"{what} is SIZE (1..15), found {len(text)} character(s)")
+    if not set(text) <= _TN_ALPHABET:
+        raise ExtensionError(f'{what} is FROM ("0123456789#*"), found {text!r}')
+    return text
+
+
+def parse_tn_auth_list(value: bytes) -> tuple[TnEntry, ...]:
+    """The TN Authorization List extension (1.3.6.1.5.5.7.1.26), RFC 8226 section 9 and Appendix A.
+
+    ``TNAuthorizationList ::= SEQUENCE SIZE (1..MAX) OF TNEntry`` with ``TNEntry ::= CHOICE { spc [0]
+    ServiceProviderCode, range [1] TelephoneNumberRange, one [2] TelephoneNumber }``. RFC 9118
+    updates RFC 8226 but does not restate this syntax. Entries come back in encoded order.
+    """
+    entries: list[TnEntry] = []
+    for node in _sequence_of(_whole(value, "TNAuthorizationList"), "TNAuthorizationList"):
+        if node.tag.tag_class != TagClass.context or node.tag.number not in (0, 1, 2):
+            raise ExtensionError(f"TNEntry is [0], [1] or [2], found tag {node.tag!r}")
+        inner = _explicit(node, node.tag.number, "TNEntry")
+        if node.tag.number == 0:
+            if inner.tag != Tag(22, False, TagClass.universal):
+                raise ExtensionError("ServiceProviderCode is a primitive IA5String")
+            entries.append(ServiceProviderCode(_ia5(inner, "ServiceProviderCode")))
+        elif node.tag.number == 2:
+            entries.append(TelephoneNumber(_telephone_number(inner, "TelephoneNumber")))
+        else:
+            parts = _sequence(inner, "TelephoneNumberRange")
+            if len(parts) < 2:
+                raise ExtensionError("TelephoneNumberRange carries start and count")
+            start = _telephone_number(parts[0], "TelephoneNumberRange.start")
+            if parts[1].tag != _INTEGER:
+                raise ExtensionError("TelephoneNumberRange.count is an INTEGER")
+            count = _non_negative(parts[1], "TelephoneNumberRange.count")
+            if count < 2:
+                raise ExtensionError(f"TelephoneNumberRange.count is (2..MAX), found {count}")
+            lengthens = (
+                None if "*" in start or "#" in start else int(start) + count >= 10 ** len(start)
+            )
+            entries.append(TelephoneNumberRange(start, count, lengthens, len(parts) - 2))
+    return tuple(entries)
+
+
 _DECODERS = {
     parse_oid_string("2.5.29.9"): parse_subject_directory_attributes,
     parse_oid_string("2.5.29.14"): parse_subject_key_identifier,
@@ -1100,6 +1206,7 @@ _DECODERS = {
     parse_oid_string("1.3.6.1.5.5.7.1.11"): parse_access_descriptions,
     parse_oid_string("1.3.6.1.4.1.11129.2.4.2"): parse_sct_list,
     parse_oid_string("1.3.6.1.4.1.11129.2.4.3"): parse_ct_poison,
+    ID_PE_TN_AUTH_LIST: parse_tn_auth_list,
 }
 
 
