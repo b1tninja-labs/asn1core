@@ -365,6 +365,26 @@ def parse_general_names(
     return tuple(_general_name(child, constraint=constraint) for child in children)
 
 
+def _check_cidr(payload: bytes) -> None:
+    """An iPAddress constraint is an address and a mask "in the style of RFC 4632 (CIDR)" (RFC 5280
+    4.2.1.10): the mask is ones then zeros, and the address has no bit set where the mask has none.
+    """
+    half = len(payload) // 2
+    address, mask = int.from_bytes(payload[:half], "big"), int.from_bytes(payload[half:], "big")
+    bits = half * 8
+    inverted = ~mask & ((1 << bits) - 1)
+    if inverted & (inverted + 1):
+        raise ExtensionError(
+            f"iPAddress mask {payload[half:].hex()} is not a run of ones then zeros",
+            rule="ip-mask-not-contiguous",
+        )
+    if address & inverted:
+        raise ExtensionError(
+            f"iPAddress constraint {payload[:half].hex()}/{payload[half:].hex()} has host bits set",
+            rule="ip-host-bits",
+        )
+
+
 def _general_name(node: Node, *, constraint: bool = False) -> GeneralName:
     tag = node.tag
     if tag.tag_class != TagClass.context or tag.number not in _KINDS:
@@ -385,6 +405,8 @@ def _general_name(node: Node, *, constraint: bool = False) -> GeneralName:
                 f"iPAddress is {len(node.payload)} octets, "
                 f"{' or '.join(map(str, allowed))} expected here (RFC 5280 4.2.1.6, 4.2.1.10)"
             )
+        if constraint:
+            _check_cidr(node.payload)
         value = node.payload
     elif n == 8:
         if tag.constructed or node.payload is None:

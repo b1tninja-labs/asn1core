@@ -22,17 +22,65 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from .errors import DecodeError, DepthExceeded, DerViolation, TruncatedError
+from .errors import (
+    DecodeError,
+    DepthExceeded,
+    DerViolation,
+    NodeLimitExceeded,
+    TruncatedError,
+)
 from .length import INDEFINITE, check_length_canonical, decode_length, encode_length
 from .oid import check_oid
 from .tag import Tag, decode_tag, encode_tag
 from .time import check_generalized_time, check_utc_time
 
-__all__ = ["MAX_DEPTH", "Defect", "Node", "decode", "encode_der", "iter_defects"]
+__all__ = [
+    "DEPTH_CEILING",
+    "MAX_DEPTH",
+    "MAX_NODES",
+    "Defect",
+    "Limits",
+    "Node",
+    "decode",
+    "encode_der",
+    "iter_defects",
+]
 
 # Nesting limit. 10,000 levels is the corpus case, and CPython's own recursion limit is the
 # wrong place to discover it, so the decoder counts depth and raises DepthExceeded.
 MAX_DEPTH = 64
+
+# The decoder recurses, two Python frames per level, so a caller-supplied ``max_depth`` is clamped to
+# this ceiling: asking for 100,000 levels used to end in RecursionError, which is not this package's
+# error. A request above the ceiling is not honoured, and the document is refused at the ceiling.
+DEPTH_CEILING = 256
+
+# Node-count cap. A node costs about 7 microseconds, so a 3 MB SEQUENCE of a million INTEGERs is 7 s of
+# CPU for the caller who asked for a certificate. The corpora at hand (PKITS, the Windows store, 75
+# real certificates) top out at 131 nodes, so "20 times the largest" would be 2,620 and would refuse
+# any CRL of a few hundred entries; the default is instead sized to the largest CRL a caller can
+# reasonably hold in memory (about 70,000 revoked entries at 7 nodes each) and costs about 3.5 s to hit.
+# A caller with a bigger CRL passes ``Limits(max_nodes=...)``.
+MAX_NODES = 500_000
+
+
+@dataclass(frozen=True, slots=True)
+class Limits:
+    """Resource limits for one ``decode`` call: nesting depth and total node count."""
+
+    max_depth: int = MAX_DEPTH
+    max_nodes: int = MAX_NODES
+
+
+class _Budget:
+    """Nodes still allowed in one ``decode`` call; one instance is shared down the recursion."""
+
+    __slots__ = ("left", "total")
+
+    def __init__(self, total: int) -> None:
+        self.total = total
+        self.left = total
+
 
 # X.690 10.2 names bitstring, octetstring and the restricted character string types: UTF8String (12),
 # NumericString, PrintableString, TeletexString, VideotexString, IA5String (18-22), GraphicString,
@@ -86,8 +134,9 @@ def decode(
     offset: int = 0,
     *,
     der: bool = False,
-    max_depth: int = MAX_DEPTH,
+    max_depth: int | None = None,
     lenient_values: bool = False,
+    limits: Limits | None = None,
 ) -> tuple[Node, int]:
     """Parse one object, returning it and the offset just past its last octet.
 
@@ -105,13 +154,33 @@ def decode(
         DecodeError: the encoding violates X.690 (reserved length form, non-minimal tag
             number, indefinite length with no terminator).
         DerViolation: legal BER on the DER path.
-        DepthExceeded: nesting passed ``max_depth``.
+        DepthExceeded: nesting passed ``max_depth`` (clamped to ``DEPTH_CEILING``), for any value
+            of ``max_depth``; ``RecursionError`` never escapes.
+        NodeLimitExceeded: the document holds more than ``limits.max_nodes`` objects.
+
+    ``max_depth``, when given, overrides ``limits.max_depth``.
     """
     if offset >= len(buffer):
         raise TruncatedError("buffer is empty at the requested offset", offset=offset)
-    return _parse(
-        buffer, offset, der=der, depth=1, max_depth=max_depth, limit=None, lenient=lenient_values
-    )
+    chosen = limits if limits is not None else Limits()
+    depth_limit = min(max_depth if max_depth is not None else chosen.max_depth, DEPTH_CEILING)
+    try:
+        return _parse(
+            buffer,
+            offset,
+            der=der,
+            depth=1,
+            max_depth=depth_limit,
+            budget=_Budget(chosen.max_nodes),
+            limit=None,
+            lenient=lenient_values,
+        )
+    except RecursionError:
+        # The ceiling keeps this unreachable on a normal stack; a caller already deep in its own
+        # recursion can still get here, and the answer is the same as for too much nesting.
+        raise DepthExceeded(
+            "nesting exhausted the interpreter's stack before the depth limit", offset=offset
+        ) from None
 
 
 def _parse(
@@ -121,6 +190,7 @@ def _parse(
     der: bool,
     depth: int,
     max_depth: int,
+    budget: _Budget,
     limit: int | None,
     lenient: bool = False,
 ) -> tuple[Node, int]:
@@ -133,7 +203,21 @@ def _parse(
     if depth > max_depth:
         raise DepthExceeded(f"nesting exceeds the limit of {max_depth}", offset=offset)
 
+    budget.left -= 1
+    if budget.left < 0:
+        raise NodeLimitExceeded(
+            f"the document holds more than {budget.total} objects", offset=offset
+        )
+
     tag, after_tag = decode_tag(buffer, offset, der=der)
+    if tag.is_universal() and tag.number == 0:
+        # X.680 Table 1 reserves UNIVERSAL 0 for the encoding rules, and X.690 8.1.5 gives it one use:
+        # `00 00` closing an indefinite length. That use is consumed by `_children_indefinite` before
+        # it calls here, so reaching this point with tag 0 means an end-of-contents marker where an
+        # element was expected (DER, or BER outside an indefinite construction). The rule is from the
+        # review that found it; X.690 itself could not be read when it was written (itulib corpus not
+        # built), so the clause number is unverified.
+        raise DecodeError("UNIVERSAL 0 (end-of-contents) is not an element", offset=offset)
     length, content_start = decode_length(buffer, after_tag)
     length_octets = buffer[after_tag:content_start]
 
@@ -161,6 +245,7 @@ def _parse(
             der=der,
             depth=depth,
             max_depth=max_depth,
+            budget=budget,
             limit=limit,
             lenient=lenient,
         )
@@ -198,6 +283,7 @@ def _parse(
             der=der,
             depth=depth,
             max_depth=max_depth,
+            budget=budget,
             lenient=lenient,
         )
         if cursor != content_end:
@@ -267,6 +353,7 @@ def _children_definite(
     der: bool,
     depth: int,
     max_depth: int,
+    budget: _Budget,
     lenient: bool = False,
 ) -> tuple[tuple[Node, ...], int]:
     """Parse children until the parent's content is exactly consumed.
@@ -283,6 +370,7 @@ def _children_definite(
             der=der,
             depth=depth + 1,
             max_depth=max_depth,
+            budget=budget,
             limit=end,
             lenient=lenient,
         )
@@ -297,6 +385,7 @@ def _children_indefinite(
     der: bool,
     depth: int,
     max_depth: int,
+    budget: _Budget,
     limit: int | None,
     lenient: bool = False,
 ) -> tuple[tuple[Node, ...], int]:
@@ -323,6 +412,7 @@ def _children_indefinite(
             der=der,
             depth=depth + 1,
             max_depth=max_depth,
+            budget=budget,
             limit=limit,
             lenient=lenient,
         )

@@ -34,6 +34,7 @@ _SEQUENCE = Tag(16, True, TagClass.universal)
 _OCTET_STRING = Tag(4, False, TagClass.universal)
 _OID = Tag(6, False, TagClass.universal)
 _INTEGER = Tag(2, False, TagClass.universal)
+_BIT_STRING = Tag(3, False, TagClass.universal)
 _BOOLEAN = Tag(1, False, TagClass.universal)
 _EXTENSIONS_SLOT = Tag(3, True, TagClass.context)
 _VERSION_SLOT = Tag(0, True, TagClass.context)
@@ -139,10 +140,24 @@ def parse_certificate(
     parts = certificate_parts(buffer, der=der, lenient_values=lenient_values)
     tbs, _ = decode(parts.tbs_certificate, der=der, lenient_values=lenient_values)
 
+    findings: list[Defect] = list(parts.defects)
+
+    def finding(rule: str, message: str) -> None:
+        """A DER-path fault that is reported when ``lenient_values`` and refused otherwise."""
+        if not der:
+            return
+        if not lenient_values:
+            raise CertificateError(message, rule=rule)
+        findings.append(Defect(rule=rule, message=message, offset=None))
+
     fields = list(tbs.children)
     version = 0
     if fields and fields[0].tag == _VERSION_SLOT:
         version = _read_version(fields.pop(0))
+        if version == 0:
+            # X.690 11.5 (clause number from the review that found this; X.690 was not readable
+            # when it was written): a DEFAULT value is not encoded under DER. v1 is the default.
+            finding("default-encoded", "version v1 is the DEFAULT and DER omits it (X.690 11.5)")
 
     required = (
         "serialNumber",
@@ -173,20 +188,35 @@ def parse_certificate(
             "(only issuerUniqueID, subjectUniqueID and extensions may follow it)"
         )
 
+    if any(node.tag == _EXTENSIONS_SLOT for node in rest) and version < 2:
+        finding(
+            "version-extensions",
+            f"extensions appear in a version {version + 1} certificate; RFC 5280 4.1.2.9 "
+            "allows them only in v3",
+        )
+    if any(node.tag in _UNIQUE_ID_SLOTS for node in rest) and version == 0:
+        finding(
+            "version-unique-id",
+            "unique identifiers appear in a version 1 certificate; RFC 5280 4.1.2.8 forbids it",
+        )
+
+    _check_algorithm_identifier(head[1], "tbsCertificate.signature")
+    _check_spki(head[5])
+
     algorithm_node, _ = decode(parts.signature_algorithm, der=der)
     if algorithm_node.tag != _SEQUENCE or not algorithm_node.children:
         raise CertificateError("signatureAlgorithm is a SEQUENCE starting with an OID")
-    if algorithm_node.children[0].tag != _OID or algorithm_node.children[0].payload is None:
-        raise CertificateError(
-            f"signatureAlgorithm starts with an OID, found {algorithm_node.children[0].tag!r}"
-        )
+    _check_algorithm_identifier(algorithm_node, "signatureAlgorithm")
+    algorithm_oid = algorithm_node.children[0].payload
+    if algorithm_oid is None:
+        raise CertificateError("signatureAlgorithm starts with a primitive OID")
 
     return Certificate(
         raw=parts.raw,
         tbs_certificate=parts.tbs_certificate,
         serial=int.from_bytes(head[0].payload, "big", signed=True),
         version=version,
-        signature_algorithm=decode_oid(algorithm_node.children[0].payload),
+        signature_algorithm=decode_oid(algorithm_oid),
         signature_algorithm_raw=parts.signature_algorithm,
         signature_value=parts.signature_value,
         issuer=parse_name(head[2]),
@@ -194,8 +224,43 @@ def parse_certificate(
         validity=_read_validity(head[3]),
         subject_public_key_info=parts.subject_public_key_info,
         extensions=_read_extensions(rest),
-        defects=parts.defects,
+        defects=tuple(findings),
     )
+
+
+def _check_algorithm_identifier(node: Node, what: str) -> None:
+    """``AlgorithmIdentifier ::= SEQUENCE { algorithm OID, parameters ANY OPTIONAL }`` (RFC 5280 4.1.1.2).
+
+    The parameters are ``ANY``, so their content is the algorithm's business and only the frame is
+    checked here: a SEQUENCE of one or two elements whose first is a primitive OID.
+    """
+    if node.tag != _SEQUENCE or not 1 <= len(node.children) <= 2:
+        raise CertificateError(
+            f"{what} is a SEQUENCE of an OID and optional parameters, "
+            f"found tag {node.tag!r} with {len(node.children)} element(s)",
+            rule="algorithm-identifier-shape",
+        )
+    algorithm = node.children[0]
+    if algorithm.tag != _OID or algorithm.payload is None:
+        raise CertificateError(
+            f"{what} starts with an OID, found {algorithm.tag!r}",
+            rule="algorithm-identifier-shape",
+        )
+
+
+def _check_spki(node: Node) -> None:
+    """``SubjectPublicKeyInfo ::= SEQUENCE { algorithm AlgorithmIdentifier, subjectPublicKey BIT STRING }``."""
+    if len(node.children) != 2:
+        raise CertificateError(
+            f"subjectPublicKeyInfo has two elements, found {len(node.children)}",
+            rule="spki-shape",
+        )
+    algorithm, key = node.children
+    _check_algorithm_identifier(algorithm, "subjectPublicKeyInfo.algorithm")
+    if key.tag != _BIT_STRING or key.payload is None:
+        raise CertificateError(
+            f"subjectPublicKey is a BIT STRING, found tag {key.tag!r}", rule="spki-shape"
+        )
 
 
 def _read_version(slot: Node) -> int:

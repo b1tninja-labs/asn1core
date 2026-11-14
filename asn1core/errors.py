@@ -50,6 +50,14 @@ class DepthExceeded(DecodeError):
     """
 
 
+class NodeLimitExceeded(DecodeError):
+    """The document holds more objects than the decoder's node-count limit allows.
+
+    A SEQUENCE of a million INTEGERs is three megabytes and seven seconds; the cap turns that into a
+    prompt, named refusal. Raise it with ``Limits(max_nodes=...)`` for a legitimately large CRL.
+    """
+
+
 class CertificateError(DecodeError):
     """Well-formed ASN.1, but not the structure RFC 5280 describes.
 
@@ -57,7 +65,15 @@ class CertificateError(DecodeError):
     `TruncatedError`, which means "the buffer ran out". A project caching keys by public key
     needs all three apart: one is a document to reject, one is a document to store as-is, and
     one is an attack to log.
+
+    ``rule`` names the finding where the refusal has a stable name (``default-encoded``,
+    ``spki-shape``, ...), in the same vocabulary ``der_violations`` uses; it is None for the
+    older, unnamed structural refusals.
     """
+
+    def __init__(self, message: str, *, offset: int | None = None, rule: str | None = None) -> None:
+        super().__init__(message if rule is None else f"{message} [{rule}]", offset=offset)
+        self.rule = rule
 
 
 class DerViolation(Asn1Error):

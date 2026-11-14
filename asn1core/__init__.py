@@ -34,6 +34,7 @@ from .errors import (
     DecodeError,
     DepthExceeded,
     DerViolation,
+    NodeLimitExceeded,
     StringPrepError,
     TruncatedError,
 )
@@ -47,7 +48,17 @@ from .name import (
     parse_name,
     within,
 )
-from .node import MAX_DEPTH, Defect, Node, decode, encode_der, iter_defects
+from .node import (
+    DEPTH_CEILING,
+    MAX_DEPTH,
+    MAX_NODES,
+    Defect,
+    Limits,
+    Node,
+    decode,
+    encode_der,
+    iter_defects,
+)
 from .oid import MAX_ARC_VALUE, MAX_OID_ARCS, check_oid, decode_oid, encode_oid, parse_oid_string
 from .stringprep import (
     insignificant_space,
@@ -86,10 +97,12 @@ from .x509 import (
 __version__ = "0.0.1"
 
 __all__ = [
+    "DEPTH_CEILING",
     "INDEFINITE",
     "MAX_ARC_VALUE",
     "MAX_CONTENT_BYTES",
     "MAX_DEPTH",
+    "MAX_NODES",
     "MAX_OID_ARCS",
     "MAX_TAG_NUMBER",
     "NO_EXPIRATION",
@@ -109,8 +122,10 @@ __all__ = [
     "DepthExceeded",
     "DerViolation",
     "Extension",
+    "Limits",
     "Name",
     "Node",
+    "NodeLimitExceeded",
     "Revoked",
     "SignedDocument",
     "StringPrepError",
