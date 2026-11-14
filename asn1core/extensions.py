@@ -29,12 +29,18 @@ crlReason is read by `crl.parse_crl` itself. The IDP decoder refuses encoded DEF
 own comment forbids; the empty-SEQUENCE rule of section 5.2.5 binds CRL issuers and is reported as
 `IssuingDistributionPoint.empty`, not refused.
 
-What is not here: the SCT list and other extensions outside RFC 5280 (ctspy, shaken and the RFC 3779
+**Policy qualifiers** stay raw in `PolicyInformation` and are read on request by
+`parse_policy_qualifier` (CPSuri, UserNotice; section 4.2.1.4). privateKeyUsagePeriod (Appendix
+A.2, prose in RFC 3280 4.2.1.4) and subjectDirectoryAttributes (4.2.1.8) are decoded; the latter's
+attribute values stay TLVs, since each is ``ANY DEFINED BY`` its type.
+
+What is not here: the x400Address and ediPartyName GeneralName alternatives (kept as raw bytes), the SCT list and other extensions outside RFC 5280 (ctspy, shaken and the RFC 3779
 resources in `resources.py` decode their own), and the legacy Netscape types.
 """
 
 from __future__ import annotations
 
+import datetime
 from dataclasses import dataclass
 
 from .cert import Extension
@@ -45,12 +51,17 @@ from .name import Name, parse_name
 from .node import Node, decode
 from .oid import decode_oid, parse_oid_string
 from .tag import Tag, TagClass
+from .time import check_generalized_time
 
 __all__ = [
+    "ID_QT_CPS",
+    "ID_QT_UNOTICE",
     "AccessDescription",
     "AuthorityKeyIdentifier",
     "BasicConstraints",
     "CertificatePolicies",
+    "DirectoryAttribute",
+    "DisplayText",
     "DistributionPoint",
     "ExtensionError",
     "GeneralName",
@@ -58,9 +69,12 @@ __all__ = [
     "IssuingDistributionPoint",
     "KeyUsage",
     "NameConstraints",
+    "NoticeReference",
     "PolicyConstraints",
     "PolicyInformation",
     "PolicyMapping",
+    "PrivateKeyUsagePeriod",
+    "UserNotice",
     "decode_extension",
     "distribution_point_names",
     "named_bits",
@@ -82,9 +96,13 @@ __all__ = [
     "parse_name_constraints",
     "parse_policy_constraints",
     "parse_policy_mappings",
+    "parse_policy_qualifier",
+    "parse_private_key_usage_period",
     "parse_reason_flags",
     "parse_sct_list",
+    "parse_subject_directory_attributes",
     "parse_subject_key_identifier",
+    "parse_user_notice",
 ]
 
 _SEQUENCE = Tag(16, True, TagClass.universal)
@@ -530,7 +548,8 @@ ANY_POLICY = parse_oid_string("2.5.29.32.0")
 
 @dataclass(frozen=True, slots=True)
 class PolicyInformation:
-    """``qualifiers`` are ``(qualifier_oid, qualifier_der)`` pairs, the qualifier uninterpreted."""
+    """``qualifiers`` are ``(qualifier_oid, qualifier_der)`` pairs, kept as sent; read one with
+    `parse_policy_qualifier`."""
 
     policy: tuple[int, ...]
     qualifiers: tuple[tuple[tuple[int, ...], bytes], ...]
@@ -557,6 +576,133 @@ def parse_certificate_policies(value: bytes) -> CertificatePolicies:
             raise ExtensionError("PolicyInformation has one or two elements")
         out.append(PolicyInformation(decode_oid(parts[0].payload), tuple(quals)))
     return tuple(out)
+
+
+# id-qt ::= { id-pkix 2 }, id-pkix ::= 1.3.6.1.5.5.7 (RFC 5280 section 4.2.1.4 and Appendix A.1).
+ID_QT_CPS = parse_oid_string("1.3.6.1.5.5.7.2.1")
+ID_QT_UNOTICE = parse_oid_string("1.3.6.1.5.5.7.2.2")
+
+_UTF8_STRING = Tag(12, False, TagClass.universal)
+_IA5_STRING = Tag(22, False, TagClass.universal)
+_VISIBLE_STRING = Tag(26, False, TagClass.universal)
+_BMP_STRING = Tag(30, False, TagClass.universal)
+_DISPLAY_KINDS = {
+    _IA5_STRING: "ia5String",
+    _VISIBLE_STRING: "visibleString",
+    _BMP_STRING: "bmpString",
+    _UTF8_STRING: "utf8String",
+}
+
+
+@dataclass(frozen=True, slots=True)
+class DisplayText:
+    """One DisplayText (RFC 5280 section 4.2.1.4): the CHOICE alternative and its characters.
+
+    Two rules of section 4.2.1.4 are left visible rather than refused. ``SIZE (1..200)`` is
+    `within_size`, because the section says certificate users "SHOULD gracefully handle
+    explicitText with more than 200 characters". "Conforming CAs MUST NOT encode explicitText as
+    VisibleString or BMPString" binds issuers and is `conforming_kind`. The control-character and
+    NFC recommendations are the caller's to check on ``text``.
+    """
+
+    kind: str
+    text: str
+
+    @property
+    def within_size(self) -> bool:
+        """``SIZE (1..200)``, counted in characters, not octets."""
+        return 1 <= len(self.text) <= 200
+
+    @property
+    def conforming_kind(self) -> bool:
+        """UTF8String (SHOULD) or IA5String (MAY), the two section 4.2.1.4 allows for explicitText."""
+        return self.kind in ("utf8String", "ia5String")
+
+
+def _display_text(node: Node, what: str) -> DisplayText:
+    kind = _DISPLAY_KINDS.get(node.tag)
+    if kind is None or node.payload is None:
+        raise ExtensionError(
+            f"{what} is a DisplayText (IA5String, VisibleString, BMPString or UTF8String), "
+            f"found tag {node.tag!r}"
+        )
+    payload = node.payload
+    # IA5String and VisibleString alphabets were already checked by decode(der=True), X.680 41.
+    if kind == "bmpString":
+        if len(payload) % 2:
+            raise ExtensionError(f"{what} BMPString has an odd number of octets")
+        codec = "utf-16-be"
+    else:
+        codec = "utf-8" if kind == "utf8String" else "ascii"
+    try:
+        text = payload.decode(codec)
+    except UnicodeDecodeError as exc:
+        raise ExtensionError(f"{what} is not a valid {kind}") from exc
+    return DisplayText(kind, text)
+
+
+@dataclass(frozen=True, slots=True)
+class NoticeReference:
+    """``NoticeReference ::= SEQUENCE { organization DisplayText, noticeNumbers SEQUENCE OF
+    INTEGER }`` (RFC 5280 section 4.2.1.4). Section 4.2.1.4 says conforming CAs "SHOULD NOT use
+    the noticeRef option"; its presence is data for the caller."""
+
+    organization: DisplayText
+    notice_numbers: tuple[int, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class UserNotice:
+    """``UserNotice ::= SEQUENCE { noticeRef OPTIONAL, explicitText DisplayText OPTIONAL }``."""
+
+    notice_ref: NoticeReference | None
+    explicit_text: DisplayText | None
+
+
+def parse_user_notice(value: bytes) -> UserNotice:
+    """The id-qt-unotice qualifier, a UserNotice (RFC 5280 section 4.2.1.4, Appendix A.2).
+
+    Both fields are OPTIONAL, so the empty SEQUENCE decodes. Neither field is tagged; they are
+    told apart by type (noticeRef is a SEQUENCE, explicitText is a string), and order is fixed.
+    """
+    children = list(_sequence(_whole(value, "UserNotice"), "UserNotice"))
+    ref = text = None
+    if children and children[0].tag == _SEQUENCE:
+        parts = children.pop(0).children
+        if len(parts) != 2:
+            raise ExtensionError("NoticeReference is { organization, noticeNumbers }")
+        organization = _display_text(parts[0], "organization")
+        numbers: list[int] = []
+        for number in _sequence(parts[1], "noticeNumbers"):
+            if number.tag != _INTEGER or number.payload is None:
+                raise ExtensionError(f"noticeNumbers holds INTEGERs, found tag {number.tag!r}")
+            numbers.append(int.from_bytes(number.payload, "big", signed=True))
+        ref = NoticeReference(organization, tuple(numbers))
+    if children:
+        text = _display_text(children.pop(0), "explicitText")
+    if children:
+        raise ExtensionError(f"unexpected element in UserNotice: tag {children[0].tag!r}")
+    return UserNotice(ref, text)
+
+
+def parse_policy_qualifier(
+    qualifier_id: tuple[int, ...], qualifier: bytes
+) -> str | UserNotice | None:
+    """Read one ``PolicyQualifierInfo.qualifier`` (RFC 5280 section 4.2.1.4) by its id.
+
+    ``qualifier`` is the qualifier's TLV, as `PolicyInformation.qualifiers` keeps it. id-qt-cps
+    gives the CPSuri (``CPSuri ::= IA5String``) as ``str``; id-qt-unotice gives a `UserNotice`;
+    any other id gives None, "not interpreted". Whether an unknown qualifier is acceptable (section
+    4.2.1.4 limits the qualifiers allowed with anyPolicy) is the caller's decision.
+    """
+    if qualifier_id == ID_QT_CPS:
+        node = _whole(qualifier, "CPSuri")
+        if node.tag != _IA5_STRING:
+            raise ExtensionError(f"CPSuri is an IA5String, found tag {node.tag!r}")
+        return _ia5(node, "CPSuri")
+    if qualifier_id == ID_QT_UNOTICE:
+        return parse_user_notice(qualifier)
+    return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -594,6 +740,82 @@ def parse_policy_constraints(value: bytes) -> PolicyConstraints:
     if children:
         raise ExtensionError(f"unexpected element in PolicyConstraints: {children[0].tag!r}")
     return PolicyConstraints(require, inhibit)
+
+
+# ---- privateKeyUsagePeriod and subjectDirectoryAttributes -------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class PrivateKeyUsagePeriod:
+    """PrivateKeyUsagePeriod; None means the bound is absent."""
+
+    not_before: datetime.datetime | None
+    not_after: datetime.datetime | None
+
+    @property
+    def empty(self) -> bool:
+        """Neither bound present, which the A.2 comment says "MUST" not happen. Reported, not
+        enforced: RFC 3280 section 4.2.1.4 states it as a rule for CAs."""
+        return self.not_before is None and self.not_after is None
+
+
+def parse_private_key_usage_period(value: bytes) -> PrivateKeyUsagePeriod:
+    """PrivateKeyUsagePeriod (id-ce 16), RFC 5280 Appendix A.2; the prose is RFC 3280 4.2.1.4.
+
+    RFC 5280 section 1 removed the section that defined it: the extension "is neither deprecated
+    nor recommended for use in the Internet PKI". Both fields are ``[n] GeneralizedTime OPTIONAL``
+    in the implicitly tagged module, so each is a primitive context tag holding GeneralizedTime
+    content octets, read under RFC 5280 section 4.1.2.5.2 as RFC 3280 4.2.1.4 requires (a
+    `DerViolation` for fractional seconds, a missing Z or missing seconds). Criticality ("MUST NOT
+    generate ... a critical private key usage period extension") and the order of the two bounds
+    are the caller's.
+    """
+    children = list(_sequence(_whole(value, "PrivateKeyUsagePeriod"), "PrivateKeyUsagePeriod"))
+    bounds: list[datetime.datetime | None] = [None, None]
+    for number, what in ((0, "notBefore"), (1, "notAfter")):
+        if children and children[0].tag == _ctx(number, False):
+            payload = children.pop(0).payload
+            if payload is None:  # pragma: no cover - a primitive node always has a payload
+                raise ExtensionError(f"{what} is a primitive GeneralizedTime")
+            bounds[number] = check_generalized_time(payload)
+    if children:
+        raise ExtensionError(f"unexpected element in PrivateKeyUsagePeriod: {children[0].tag!r}")
+    return PrivateKeyUsagePeriod(bounds[0], bounds[1])
+
+
+_SET = Tag(17, True, TagClass.universal)
+
+
+@dataclass(frozen=True, slots=True)
+class DirectoryAttribute:
+    """One ``Attribute ::= SEQUENCE { type AttributeType, values SET OF AttributeValue }`` (RFC
+    5280 Appendix A.1). ``values`` are the AttributeValue TLVs as sent: ``ANY DEFINED BY type``,
+    so reading them needs the attribute's own definition."""
+
+    type: tuple[int, ...]
+    values: tuple[bytes, ...]
+
+
+def parse_subject_directory_attributes(value: bytes) -> tuple[DirectoryAttribute, ...]:
+    """``SubjectDirectoryAttributes ::= SEQUENCE SIZE (1..MAX) OF Attribute`` (RFC 5280 4.2.1.8).
+
+    An Attribute with an empty value SET is refused (A.1: "at least one value is required"); the
+    SET OF order is DER's and checked by `decode`. "Conforming CAs MUST mark this extension as
+    non-critical" is a rule on the Extension, the caller's.
+    """
+    out: list[DirectoryAttribute] = []
+    whole = _whole(value, "SubjectDirectoryAttributes")
+    for attr in _sequence_of(whole, "SubjectDirectoryAttributes"):
+        parts = _sequence(attr, "Attribute")
+        if len(parts) != 2 or parts[0].tag != _OID or parts[0].payload is None:
+            raise ExtensionError("Attribute is { type OID, values SET OF }")
+        if parts[1].tag != _SET:
+            raise ExtensionError(f"Attribute values is a SET OF, found tag {parts[1].tag!r}")
+        if not parts[1].children:
+            raise ExtensionError("Attribute values is empty; at least one value is required (A.1)")
+        values = tuple(child.raw for child in parts[1].children)
+        out.append(DirectoryAttribute(decode_oid(parts[0].payload), values))
+    return tuple(out)
 
 
 # ---- authorityInfoAccess and CRL distribution points -------------------------------------
@@ -850,7 +1072,9 @@ def parse_ct_poison(value: bytes) -> bool:
 
 
 _DECODERS = {
+    parse_oid_string("2.5.29.9"): parse_subject_directory_attributes,
     parse_oid_string("2.5.29.14"): parse_subject_key_identifier,
+    parse_oid_string("2.5.29.16"): parse_private_key_usage_period,
     parse_oid_string("2.5.29.15"): parse_key_usage,
     parse_oid_string("2.5.29.17"): lambda v: parse_general_names(
         _whole(v, "SubjectAltName"), "SubjectAltName"
