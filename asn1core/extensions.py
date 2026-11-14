@@ -71,6 +71,7 @@ __all__ = [
     "parse_certificate_policies",
     "parse_crl_distribution_points",
     "parse_crl_number",
+    "parse_ct_poison",
     "parse_delta_crl_indicator",
     "parse_extended_key_usage",
     "parse_freshest_crl",
@@ -82,6 +83,7 @@ __all__ = [
     "parse_policy_constraints",
     "parse_policy_mappings",
     "parse_reason_flags",
+    "parse_sct_list",
     "parse_subject_key_identifier",
 ]
 
@@ -817,6 +819,36 @@ def parse_issuing_distribution_point(value: bytes) -> IssuingDistributionPoint:
 
 # ---- dispatch -----------------------------------------------------------------------------
 
+
+def parse_sct_list(value: bytes) -> bytes:
+    """The embedded SCT list extension (1.3.6.1.4.1.11129.2.4.2): the octets of the inner OCTET STRING.
+
+    RFC 6962 section 3.3 paragraph 4 encodes the TLS ``SignedCertificateTimestampList`` "as an ASN.1
+    OCTET STRING" inside extnValue, so two OCTET STRING layers surround it; RFC 9162 section 7.1 keeps
+    the same double wrapping for its successor extension. The TLS structure inside is the caller's
+    (ctspy's); this returns its octets, unread.
+    """
+    node = _whole(value, "SignedCertificateTimestampList")
+    if node.tag != _OCTET_STRING or node.payload is None:
+        raise ExtensionError(
+            f"the SCT list extension holds one OCTET STRING, found tag {node.tag!r}"
+        )
+    return node.payload
+
+
+def parse_ct_poison(value: bytes) -> bool:
+    """The precertificate poison (1.3.6.1.4.1.11129.2.4.3): True when extnValue is ASN.1 NULL.
+
+    RFC 6962 section 3.1: the extension's "extnValue OCTET STRING contains ASN.1 NULL data (0x05
+    0x00)". NULL has exactly one DER encoding, so anything else is refused. The poison is deliberately
+    not in the certificate layer's recognised set: it exists so that a precertificate is never accepted
+    as a certificate, which only works while it stays an unrecognised critical extension.
+    """
+    if value != b"\x05\x00":
+        raise ExtensionError(f"the CT poison is NULL (05 00), found {value.hex() or 'nothing'}")
+    return True
+
+
 _DECODERS = {
     parse_oid_string("2.5.29.14"): parse_subject_key_identifier,
     parse_oid_string("2.5.29.15"): parse_key_usage,
@@ -842,6 +874,8 @@ _DECODERS = {
     parse_oid_string("2.5.29.54"): parse_inhibit_any_policy,
     parse_oid_string("1.3.6.1.5.5.7.1.1"): parse_access_descriptions,
     parse_oid_string("1.3.6.1.5.5.7.1.11"): parse_access_descriptions,
+    parse_oid_string("1.3.6.1.4.1.11129.2.4.2"): parse_sct_list,
+    parse_oid_string("1.3.6.1.4.1.11129.2.4.3"): parse_ct_poison,
 }
 
 

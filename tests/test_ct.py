@@ -14,7 +14,7 @@ from __future__ import annotations
 import pytest
 from build_support import NOW, YEAR, Signer, ec_signer
 
-from asn1core import CertificateError, decode
+from asn1core import CertificateError, decode, parse_certificate
 from asn1core.build import (
     ExtensionSpec,
     Profile,
@@ -27,6 +27,7 @@ from asn1core.build import (
     octet_string,
     tbs_certificate,
 )
+from asn1core.extensions import ExtensionError, decode_extension, parse_ct_poison, parse_sct_list
 from asn1core.x509 import tbs_without_extension
 
 SCT_OID = "1.3.6.1.4.1.11129.2.4.2"
@@ -89,3 +90,32 @@ def test_a_duplicated_extension_is_refused_not_guessed() -> None:
     with pytest.raises(CertificateError) as caught:
         tbs_without_extension(duplicate, SCT_OID)
     assert caught.value.rule == "duplicate-extension"
+
+
+def test_sct_list_is_the_inner_octet_string() -> None:
+    cert = parse_certificate(_signed(_tbs(CONSTRAINTS, SCT, USAGE)))
+    found = cert.extension(SCT_OID)
+    assert found is not None
+    assert parse_sct_list(found.value) == SCT_LIST
+    assert decode_extension(found) == SCT_LIST
+    with pytest.raises(ExtensionError):
+        parse_sct_list(null())  # one element, but not an OCTET STRING
+    with pytest.raises(ExtensionError):
+        parse_sct_list(octet_string(SCT_LIST) + b"\x00")
+
+
+def test_poison_must_be_null() -> None:
+    cert = parse_certificate(_signed(_tbs(POISON, USAGE)))
+    found = cert.extension(POISON_OID)
+    assert found is not None
+    assert parse_ct_poison(found.value) is True
+    assert decode_extension(found) is True
+    for wrong in (b"", bytes.fromhex("0400"), bytes.fromhex("050100"), bytes.fromhex("05000500")):
+        with pytest.raises(ExtensionError):
+            parse_ct_poison(wrong)
+
+
+def test_poison_stays_an_unrecognised_critical_extension() -> None:
+    """RFC 6962 3.1: the poison exists so that a precertificate is never accepted as a certificate."""
+    cert = parse_certificate(_signed(_tbs(POISON, USAGE)))
+    assert [ext.dotted_oid for ext in cert.unrecognised_critical] == [POISON_OID]
