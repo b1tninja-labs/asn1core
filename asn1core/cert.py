@@ -18,6 +18,7 @@ not written as `FALSE`. An extension with two children is not malformed; it is n
 from __future__ import annotations
 
 import datetime
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from .errors import CertificateError
@@ -223,7 +224,7 @@ def parse_certificate(
         subject=parse_name(head[4]),
         validity=_read_validity(head[3]),
         subject_public_key_info=parts.subject_public_key_info,
-        extensions=_read_extensions(rest),
+        extensions=_read_extensions(rest, finding),
         defects=tuple(findings),
     )
 
@@ -298,21 +299,34 @@ def _read_time(node: Node) -> datetime.datetime:
     raise CertificateError(f"a Time is UTCTime or GeneralizedTime, found tag {node.tag!r}")
 
 
-def _read_extensions(fields: list[Node]) -> tuple[Extension, ...]:
+def _read_extensions(
+    fields: list[Node], finding: Callable[[str, str], None]
+) -> tuple[Extension, ...]:
     """Find the `[3]` slot wherever it sits, and read the list inside it."""
     for node in fields:
         if node.tag == _EXTENSIONS_SLOT:
             if len(node.children) != 1 or node.children[0].tag != _SEQUENCE:
                 raise CertificateError("extensions is [3] EXPLICIT wrapping a SEQUENCE")
-            return parse_extensions(node.children[0])
+            return parse_extensions(node.children[0], finding=finding)
     return ()
 
 
-def parse_extensions(node: Node) -> tuple[Extension, ...]:
+def parse_extensions(
+    node: Node,
+    *,
+    der: bool = True,
+    finding: Callable[[str, str], None] | None = None,
+) -> tuple[Extension, ...]:
     """Read `SEQUENCE OF Extension`, honouring the `DEFAULT FALSE` that makes `critical` absent.
 
     Shared with `crl.py`: CRL extensions and CRL entry extensions use the same structure, and
     reading them a second time by a slightly different implementation is how the two drift apart.
+
+    An explicit ``01 01 00`` is an encoded DEFAULT, which X.690 11.5 forbids under DER (row
+    ``dk.critical-default``). With ``der=True`` it raises `CertificateError` with rule
+    ``default-encoded``; ``finding(rule, message)``, when given, is called instead and decides (it is
+    how `parse_certificate` turns the refusal into a defect under ``lenient_values``). ``der=False``
+    reads it as BER does, as non-critical.
     """
     if node.tag != _SEQUENCE:
         raise CertificateError(f"an Extensions list is a SEQUENCE, found tag {node.tag!r}")
@@ -334,6 +348,14 @@ def parse_extensions(node: Node) -> tuple[Extension, ...]:
             if flag.tag != _BOOLEAN or flag.payload not in (b"\xff", b"\x00"):
                 raise CertificateError("an extension's critical flag is a canonical BOOLEAN")
             critical = flag.payload == b"\xff"
+            if not critical:
+                message = (
+                    "an extension's critical flag is DEFAULT FALSE and DER omits it (X.690 11.5)"
+                )
+                if finding is not None:
+                    finding("default-encoded", message)
+                elif der:
+                    raise CertificateError(message, rule="default-encoded")
             value_node = child.children[2]
         if value_node.tag != _OCTET_STRING or value_node.payload is None:
             raise CertificateError(

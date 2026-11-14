@@ -468,14 +468,16 @@ def test_a_crl_reason_with_a_second_object_after_it_is_rejected() -> None:
         parse_crl(signed(crl_tbs(seq(entry))))
 
 
-def test_an_explicit_critical_false_is_parsed_and_left_for_the_profile_layer(
+def test_an_explicit_critical_false_is_refused_under_der_and_still_parses_as_ber(
     root_ecdsa: bytes,
 ) -> None:
-    """DER says a DEFAULT value is omitted, so writing `critical FALSE` is a profile fault.
+    """DER says a DEFAULT value is omitted (X.690 11.5), so writing `critical FALSE` is a DER violation.
 
-    Reading it is still unambiguous, and rejecting shipped documents over a spelling the schema
-    resolves is the same mistake this package avoids for time and name encodings: the codec reports
-    and parses, `pkix` decides.
+    This test used to assert the opposite - that the codec parsed it and left it for `pkix` - and row
+    `dk.critical-default` found that was the gap: the same encoded DEFAULT is refused for the version
+    (`default-encoded`) and for `cA FALSE`, so the extension flag was the odd one out. Reading it is
+    still unambiguous, so BER keeps parsing it as non-critical and `lenient_values` reports it as a
+    defect; the full matrix is in `test_critical_default.py`.
     """
     cert = parse_certificate(root_ecdsa)
     children = tbs_children(root_ecdsa)
@@ -485,6 +487,10 @@ def test_an_explicit_critical_false_is_parsed_and_left_for_the_profile_layer(
     rewritten = seq(first.children[0].raw, tlv(0x01, b"\x00"), first.children[-1].raw)
     rebuilt = context(3, seq(rewritten, *[c.raw for c in inner.children[1:]]))
     children[-1] = rebuilt
-    again = parse_certificate(rebuild(children, cert))
+    document = rebuild(children, cert)
+    with pytest.raises(CertificateError) as caught:
+        parse_certificate(document)
+    assert caught.value.rule == "default-encoded"
+    again = parse_certificate(document, der=False)
     assert again.extensions[0].critical is False
     assert again.extensions[0].dotted_oid == cert.extensions[0].dotted_oid

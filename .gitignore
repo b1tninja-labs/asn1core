@@ -2,7 +2,9 @@ __pycache__/
 *.py[cod]
 *.egg-info/
 .venv/
-build/
+# Anchored to the repository root: an unanchored `build/` also ignored the `asn1core/build/` package,
+# so the DER builder would have been left out of every commit and every wheel without any warning.
+/build/
 dist/
 .coverage
 htmlcov/

@@ -93,6 +93,25 @@ class DerViolation(Asn1Error):
         self.offset = offset
 
 
+class BuildError(Asn1Error):
+    """The builder was asked for something it will not encode.
+
+    The encoder's counterpart of `DerViolation`: where the decoder names the rule a document
+    breaks, this names the rule the *requested* document would break, so a caller that fed it a
+    BIT STRING with a stray unused bit learns that, not "invalid argument". It is raised for values
+    that have no canonical DER (non-zero unused bits, a PrintableString with an underscore) and for
+    profile rules the caller asked to have enforced (RFC 5280's 20-octet serial number). A wrong
+    *type* is a ``TypeError``, as elsewhere in the package.
+
+    ``rule`` is a stable lowercase name, in the vocabulary of `DerViolation.rule` where the same
+    rule is checked on the reading side.
+    """
+
+    def __init__(self, message: str, *, rule: str | None = None) -> None:
+        super().__init__(message if rule is None else f"{message} [{rule}]")
+        self.rule = rule
+
+
 class StringPrepError(Asn1Error):
     """A string the RFC 4518 profile refuses at its Prohibit step (§2.4).
 

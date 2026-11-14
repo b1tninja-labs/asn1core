@@ -171,7 +171,7 @@ def parse_crl(buffer: bytes, *, der: bool = True) -> Crl:
     # them in the wrong order turns `a0 ...` into a phantom entry or loses the real extensions.
     entries: tuple[Revoked, ...] = ()
     if rest and rest[0].tag == _SEQUENCE:
-        entries = tuple(_read_entry(child) for child in rest[0].children)
+        entries = tuple(_read_entry(child, der=der) for child in rest[0].children)
         rest = rest[1:]
 
     extensions: tuple[Extension, ...] = ()
@@ -181,7 +181,7 @@ def parse_crl(buffer: bytes, *, der: bool = True) -> Crl:
             raise CertificateError(
                 f"crlExtensions is [0] EXPLICIT wrapping a SEQUENCE, found tag {slot.tag!r}"
             )
-        extensions = parse_extensions(slot.children[0])
+        extensions = parse_extensions(slot.children[0], der=der)
         rest = rest[1:]
     if rest:
         raise CertificateError(f"a CRL runs past crlExtensions: extra tag {rest[0].tag!r}")
@@ -232,7 +232,7 @@ def _read_time(node: Node) -> datetime.datetime:
     raise CertificateError(f"a Time is UTCTime or GeneralizedTime, found tag {node.tag!r}")
 
 
-def _read_entry(node: Node) -> Revoked:
+def _read_entry(node: Node, *, der: bool) -> Revoked:
     """Read one `CRLEntry`: serial, date, and optionally a bare untagged `Extensions`."""
     if node.tag != _SEQUENCE or len(node.children) not in (2, 3):
         raise CertificateError(
@@ -247,7 +247,7 @@ def _read_entry(node: Node) -> Revoked:
 
     extensions: tuple[Extension, ...] = ()
     if len(node.children) == 3:
-        extensions = parse_extensions(node.children[2])
+        extensions = parse_extensions(node.children[2], der=der)
     return Revoked(
         serial=int.from_bytes(serial_node.payload, "big", signed=True),
         revocation_date=_read_time(date_node),

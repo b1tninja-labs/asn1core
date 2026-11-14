@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from .cert import Certificate, Extension, parse_certificate, parse_extensions
 from .crl import Crl, Revoked, parse_crl
+from .csr import CertificationRequest, RequestAttribute, parse_csr, requested_extensions
 from .der import (
     PRINTABLE_ALPHABET,
     check_bit_string,
@@ -30,6 +31,7 @@ from .der import (
 from .errors import (
     ArmourError,
     Asn1Error,
+    BuildError,
     CertificateError,
     DecodeError,
     DepthExceeded,
@@ -113,9 +115,11 @@ __all__ = [
     "ArmourError",
     "Asn1Error",
     "Attribute",
+    "BuildError",
     "Certificate",
     "CertificateError",
     "CertificateParts",
+    "CertificationRequest",
     "Crl",
     "DecodeError",
     "Defect",
@@ -126,6 +130,7 @@ __all__ = [
     "Name",
     "Node",
     "NodeLimitExceeded",
+    "RequestAttribute",
     "Revoked",
     "SignedDocument",
     "StringPrepError",
@@ -162,12 +167,14 @@ __all__ = [
     "normalize_value",
     "parse_certificate",
     "parse_crl",
+    "parse_csr",
     "parse_extensions",
     "parse_name",
     "parse_oid_string",
     "preparation_issues",
     "prepare_value",
     "prohibited_characters",
+    "requested_extensions",
     "signature_algorithm",
     "signed_document_parts",
     "spki_sha256",

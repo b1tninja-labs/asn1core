@@ -1,0 +1,182 @@
+"""PKCS #10 certification requests, read: RFC 2986 §4, with the signed region kept as stored.
+
+``CertificationRequest ::= SEQUENCE { certificationRequestInfo, signatureAlgorithm, signature BIT
+STRING }`` is the same outer shape as a certificate or a CRL, so the signed region and the signature
+come from `x509.signed_document_parts` and `certification_request_info` is the stored TLV: "The value
+of the certificationRequestInfo component is DER encoded, yielding an octet string" that is signed
+(§4.2), which is what a verifier hashes and why it is not rebuilt from the parsed fields.
+
+What is checked, each from the ASN.1 of §4.1 in a module that is ``IMPLICIT TAGS``:
+
+* ``version INTEGER { v1(0) } (v1,...)`` is **not a DEFAULT**, so it must be present, and a request
+  whose version is anything but 0 is refused: the extension marker names no later version, and
+  guessing at one is how a parser comes to accept a document it cannot read. (rule ``csr-version``)
+* ``attributes [0] Attributes`` is **not OPTIONAL**: a request without the ``[0]`` slot is malformed
+  (rule ``csr-attributes-missing``), and one with no attributes is ``a0 00``.
+* each ``Attribute`` is ``SEQUENCE { type OID, values SET SIZE(1..MAX) }``; an empty set is refused
+  (rule ``csr-attribute-values``).
+
+Attribute values are returned as the stored TLVs, uninterpreted, except by `requested_extensions`, which
+reads the one attribute this layer knows: ``extensionRequest``, RFC 2985 §5.4.2, 1.2.840.113549.1.9.14.
+Whether the request's *signature verifies*, and whether its attributes (a challenge password, an
+extension request) may be honoured, are the issuer's decisions and not made here.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from .cert import Extension, parse_extensions
+from .errors import CertificateError
+from .name import Name, parse_name
+from .node import Defect, Node, decode
+from .oid import decode_oid
+from .tag import Tag, TagClass
+from .x509 import signed_document_parts
+
+__all__ = [
+    "ID_PKCS9_EXTENSION_REQUEST",
+    "CertificationRequest",
+    "RequestAttribute",
+    "parse_csr",
+    "requested_extensions",
+]
+
+#: RFC 2985: ``pkcs-9-at-extensionRequest ::= {pkcs-9 14}``.
+ID_PKCS9_EXTENSION_REQUEST = (1, 2, 840, 113549, 1, 9, 14)
+
+_SEQUENCE = Tag(16, True, TagClass.universal)
+_SET = Tag(17, True, TagClass.universal)
+_INTEGER = Tag(2, False, TagClass.universal)
+_OID = Tag(6, False, TagClass.universal)
+_ATTRIBUTES_SLOT = Tag(0, True, TagClass.context)
+
+
+@dataclass(frozen=True, slots=True)
+class RequestAttribute:
+    """One ``Attribute``: its type and each value as the stored TLV."""
+
+    oid: tuple[int, ...]
+    values: tuple[bytes, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class CertificationRequest:
+    """A parsed request. ``certification_request_info`` is the signed octets, as stored."""
+
+    raw: bytes
+    certification_request_info: bytes
+    version: int
+    subject: Name
+    subject_public_key_info: bytes
+    attributes: tuple[RequestAttribute, ...]
+    signature_algorithm: tuple[int, ...]
+    signature_algorithm_raw: bytes
+    signature_value: bytes
+    defects: tuple[Defect, ...] = ()
+
+
+def parse_csr(
+    buffer: bytes, *, der: bool = True, lenient_values: bool = False
+) -> CertificationRequest:
+    """Read a DER certification request, locating each field by the grammar of RFC 2986 §4.1.
+
+    Raises:
+        CertificateError: the shape is not §4's: wrong field count, version not 0, no ``[0]`` slot,
+            an attribute without a value. ``rule`` names the finding where there is a stable name.
+        DerViolation, TruncatedError, DecodeError: from the codec.
+    """
+    document = signed_document_parts(
+        buffer, der=der, label="certification request", lenient_values=lenient_values
+    )
+    info = document.tbs
+    if len(info.children) != 4:
+        raise CertificateError(
+            f"a CertificationRequestInfo has four fields (version, subject, subjectPKInfo, "
+            f"attributes), found {len(info.children)}",
+            rule="csr-shape",
+        )
+    version_node, subject_node, spki_node, attributes_node = info.children
+    if version_node.tag != _INTEGER or version_node.payload is None:
+        raise CertificateError(
+            f"version is an INTEGER, found tag {version_node.tag!r}", rule="csr-version"
+        )
+    version = int.from_bytes(version_node.payload, "big", signed=True)
+    if version != 0:
+        raise CertificateError(
+            f"version {version} is not v1(0), the only version RFC 2986 4.1 defines",
+            rule="csr-version",
+        )
+    if subject_node.tag != _SEQUENCE:
+        raise CertificateError(f"subject is a Name, found tag {subject_node.tag!r}")
+    if spki_node.tag != _SEQUENCE:
+        raise CertificateError(f"subjectPKInfo is a SEQUENCE, found tag {spki_node.tag!r}")
+    if attributes_node.tag != _ATTRIBUTES_SLOT:
+        raise CertificateError(
+            "attributes [0] is not OPTIONAL in RFC 2986 4.1 and is missing "
+            f"(found tag {attributes_node.tag!r})",
+            rule="csr-attributes-missing",
+        )
+
+    algorithm, _ = decode(document.signature_algorithm, der=der)
+    if not algorithm.children or algorithm.children[0].tag != _OID:
+        raise CertificateError("signatureAlgorithm is a SEQUENCE starting with an OID")
+    algorithm_oid = algorithm.children[0].payload
+    if algorithm_oid is None:
+        raise CertificateError("signatureAlgorithm starts with a primitive OID")
+
+    return CertificationRequest(
+        raw=document.raw,
+        certification_request_info=document.to_be_signed,
+        version=version,
+        subject=parse_name(subject_node),
+        subject_public_key_info=spki_node.raw,
+        attributes=tuple(_attribute(node) for node in attributes_node.children),
+        signature_algorithm=decode_oid(algorithm_oid),
+        signature_algorithm_raw=document.signature_algorithm,
+        signature_value=document.signature_value,
+        defects=document.defects,
+    )
+
+
+def _attribute(node: Node) -> RequestAttribute:
+    if node.tag != _SEQUENCE or len(node.children) != 2:
+        raise CertificateError(
+            "an Attribute is SEQUENCE { type, values }", rule="csr-attribute-shape"
+        )
+    oid_node, values_node = node.children
+    if oid_node.tag != _OID or oid_node.payload is None:
+        raise CertificateError(
+            f"an attribute type is an OID, found tag {oid_node.tag!r}", rule="csr-attribute-shape"
+        )
+    if values_node.tag != _SET:
+        raise CertificateError(
+            f"an attribute's values are a SET, found tag {values_node.tag!r}",
+            rule="csr-attribute-shape",
+        )
+    if not values_node.children:
+        raise CertificateError(
+            "an attribute's values are SET SIZE(1..MAX) and this one is empty",
+            rule="csr-attribute-values",
+        )
+    return RequestAttribute(
+        oid=decode_oid(oid_node.payload),
+        values=tuple(child.raw for child in values_node.children),
+    )
+
+
+def requested_extensions(request: CertificationRequest) -> tuple[Extension, ...]:
+    """The extensions asked for by an ``extensionRequest`` attribute, or ``()`` when there is none.
+
+    RFC 2985 §5.4.2 makes it single-valued, so a second value, or a second attribute of the type,
+    is refused rather than merged: two lists of requested extensions have no defined union.
+    """
+    found = [a for a in request.attributes if a.oid == ID_PKCS9_EXTENSION_REQUEST]
+    if not found:
+        return ()
+    if len(found) > 1 or len(found[0].values) != 1:
+        raise CertificateError(
+            "extensionRequest is SINGLE VALUE (RFC 2985 5.4.2)", rule="csr-extension-request"
+        )
+    node, _ = decode(found[0].values[0], der=True)
+    return parse_extensions(node)

@@ -114,6 +114,30 @@ that either reading of §2.4 would refuse.
 Unknown tags survive decode-encode verbatim. Certificate extensions are the whole reason
 this library is needed, and a codec that drops what it does not recognise defeats the point.
 
+## Building DER
+
+`asn1core.build` is the encoder half, and it **only constructs DER-valid output**: minimal lengths, SET OF
+sorted (X.690 §11.6), a DEFAULT never written (§11.5), INTEGER minimal two's complement, BIT STRING unused
+bits zero. Something with no canonical DER is a `BuildError` naming the rule, never a quiet fix.
+
+```python
+from asn1core import build
+
+ext = build.basic_constraints(True, 0)          # critical=True by default for a CA; FALSE is never written
+tbs = build.tbs_certificate(serial=1, signature_algorithm=alg, issuer=ca, subject=ca,
+                            not_before=nb, not_after=na, subject_public_key_info=spki,
+                            extensions=[ext, build.key_usage("keyCertSign")])
+der = build.certificate(tbs, alg, my_signer(tbs))   # the caller signs; nothing here holds a key
+```
+
+`tbs_certificate`, `tbs_cert_list` and `certification_request_info` return the exact octets to sign, and
+`certificate`, `certificate_list` and `certification_request` join the signature on. `profile="rfc5280"`
+(the default) enforces the profile's MUSTs decidable from the arguments; `profile="der"` leaves only the
+encoding rules, for building the document a validator should refuse. Name forms follow RFC 9549 and
+RFC 9598 (IDNs as A-labels, `SmtpUTF8Mailbox`), and RFC 9925 unsigned certificates and RFC 9608
+`noRevAvail` are supported. `ROADMAP.md` rows `dk.build`, `dk.csr`, `dk.critical-default`,
+`dk.unsigned-cert` and `dk.name-9549` carry the evidence.
+
 ## Where the code came from
 
 The module decomposition descends from the `ber` package of

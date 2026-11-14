@@ -1,0 +1,247 @@
+"""asn1core.build - a DER encoder and certificate, CRL and certification-request builders.
+
+The reader side of this package refuses what DER forbids and records what it tolerated. This is its
+other half: **it only constructs DER-valid output**. Lengths are minimal, SET OF is sorted, a DEFAULT
+is never written, an INTEGER is minimal two's complement, a BIT STRING's unused bits are zero. Where a
+caller asks for something with no canonical DER the answer is a `BuildError` naming the rule, not a
+quiet fix.
+
+Three layers, each importable on its own:
+
+* `primitives` - one function per ASN.1 type, each returning a complete TLV: `integer`, `boolean`,
+  `object_identifier`, `octet_string`, `bit_string`, `named_bit_string`, the string types, `time`,
+  `sequence`, `set_of`, `explicit`, `implicit`, and `default`, which is how X.690 §11.5 ("shall not
+  include an encoding for any component value which is equal to its default value") becomes a call.
+  `raw` admits bytes the caller already has after checking their framing, and is the only way to get
+  a non-canonical value into a built document.
+* `names`, `general_names`, `extensions` - `Name`, the RFC 9549 / RFC 9598 internationalized name
+  forms, and `ExtensionSpec` with the RFC 5280 extension builders, the `critical` flag decided in one
+  place.
+* `certificate`, `crl`, `csr` - `tbs_certificate` / `certificate`, `tbs_cert_list` /
+  `certificate_list`, `certification_request_info` / `certification_request`, and the RFC 9925
+  unsigned certificate. **None of them signs.** Each returns the to-be-signed bytes, the caller signs
+  them, and the second function joins the signature on.
+
+``profile="rfc5280"`` (the default everywhere it appears) enforces the profile's MUSTs that can be
+decided from the arguments; ``profile="der"`` leaves only the DER and grammar rules, which is how a
+test builds the out-of-profile document a validator should refuse.
+
+Every output is meant to survive `asn1core.decode(..., der=True)` and the `parse_*` readers, and the
+tests in `tests/test_build_*.py` read each one back through them and through `cryptography`.
+"""
+
+from __future__ import annotations
+
+from .certificate import (
+    ID_ALG_UNSIGNED,
+    algorithm_identifier,
+    certificate,
+    ec_public_key,
+    okp_public_key,
+    rsa_public_key,
+    subject_public_key_info,
+    tbs_certificate,
+    unsigned_certificate,
+    unsigned_tbs_certificate,
+)
+from .crl import certificate_list, revoked_entry, tbs_cert_list
+from .csr import (
+    ID_PKCS9_EXTENSION_REQUEST,
+    certification_request,
+    certification_request_info,
+    csr_attribute,
+    extension_request,
+)
+from .extensions import (
+    ANY_POLICY,
+    ID_AD_CA_ISSUERS,
+    ID_AD_CA_REPOSITORY,
+    ID_AD_OCSP,
+    ID_AD_TIME_STAMPING,
+    ID_QT_CPS,
+    KEY_USAGE_BITS,
+    NO_REV_AVAIL_OID,
+    REASON_CODES,
+    ExtensionSpec,
+    access_description,
+    authority_info_access,
+    authority_key_identifier,
+    basic_constraints,
+    certificate_issuer,
+    certificate_policies,
+    crl_distribution_points,
+    crl_number,
+    delta_crl_indicator,
+    distribution_point,
+    extended_key_usage,
+    extension,
+    freshest_crl,
+    general_subtree,
+    inhibit_any_policy,
+    invalidity_date,
+    issuer_alt_name,
+    issuing_distribution_point,
+    key_identifier_sha1,
+    key_usage,
+    name_constraints,
+    no_rev_avail,
+    policy_constraints,
+    policy_information,
+    policy_mappings,
+    reason_code,
+    subject_alt_name,
+    subject_info_access,
+    subject_key_identifier,
+)
+from .general_names import (
+    ID_ON_SMTP_UTF8_MAILBOX,
+    directory_name,
+    dns_name,
+    general_names,
+    ip_address,
+    ip_constraint,
+    other_name,
+    registered_id,
+    rfc822_name,
+    smtp_utf8_mailbox,
+    uri,
+)
+from .names import (
+    ATTRIBUTE_TYPES,
+    ID_RDNA_UNSIGNED,
+    AttributeType,
+    Profile,
+    attribute,
+    name,
+    rdn,
+    unsigned_issuer,
+)
+from .primitives import (
+    bit_string,
+    bmp_string,
+    boolean,
+    default,
+    enumerated,
+    explicit,
+    generalized_time,
+    ia5_string,
+    implicit,
+    integer,
+    named_bit_string,
+    null,
+    numeric_string,
+    object_identifier,
+    octet_string,
+    printable_string,
+    raw,
+    sequence,
+    set_of,
+    time,
+    tlv,
+    utc_time,
+    utf8_string,
+    visible_string,
+)
+
+__all__ = [
+    "ANY_POLICY",
+    "ATTRIBUTE_TYPES",
+    "ID_AD_CA_ISSUERS",
+    "ID_AD_CA_REPOSITORY",
+    "ID_AD_OCSP",
+    "ID_AD_TIME_STAMPING",
+    "ID_ALG_UNSIGNED",
+    "ID_ON_SMTP_UTF8_MAILBOX",
+    "ID_PKCS9_EXTENSION_REQUEST",
+    "ID_QT_CPS",
+    "ID_RDNA_UNSIGNED",
+    "KEY_USAGE_BITS",
+    "NO_REV_AVAIL_OID",
+    "REASON_CODES",
+    "AttributeType",
+    "ExtensionSpec",
+    "Profile",
+    "access_description",
+    "algorithm_identifier",
+    "attribute",
+    "authority_info_access",
+    "authority_key_identifier",
+    "basic_constraints",
+    "bit_string",
+    "bmp_string",
+    "boolean",
+    "certificate",
+    "certificate_issuer",
+    "certificate_list",
+    "certificate_policies",
+    "certification_request",
+    "certification_request_info",
+    "crl_distribution_points",
+    "crl_number",
+    "csr_attribute",
+    "default",
+    "delta_crl_indicator",
+    "directory_name",
+    "distribution_point",
+    "dns_name",
+    "ec_public_key",
+    "enumerated",
+    "explicit",
+    "extended_key_usage",
+    "extension",
+    "extension_request",
+    "freshest_crl",
+    "general_names",
+    "general_subtree",
+    "generalized_time",
+    "ia5_string",
+    "implicit",
+    "inhibit_any_policy",
+    "integer",
+    "invalidity_date",
+    "ip_address",
+    "ip_constraint",
+    "issuer_alt_name",
+    "issuing_distribution_point",
+    "key_identifier_sha1",
+    "key_usage",
+    "name",
+    "name_constraints",
+    "named_bit_string",
+    "no_rev_avail",
+    "null",
+    "numeric_string",
+    "object_identifier",
+    "octet_string",
+    "okp_public_key",
+    "other_name",
+    "policy_constraints",
+    "policy_information",
+    "policy_mappings",
+    "printable_string",
+    "raw",
+    "rdn",
+    "reason_code",
+    "registered_id",
+    "revoked_entry",
+    "rfc822_name",
+    "rsa_public_key",
+    "sequence",
+    "set_of",
+    "smtp_utf8_mailbox",
+    "subject_alt_name",
+    "subject_info_access",
+    "subject_key_identifier",
+    "subject_public_key_info",
+    "tbs_cert_list",
+    "tbs_certificate",
+    "time",
+    "tlv",
+    "unsigned_certificate",
+    "unsigned_issuer",
+    "unsigned_tbs_certificate",
+    "uri",
+    "utc_time",
+    "utf8_string",
+    "visible_string",
+]
