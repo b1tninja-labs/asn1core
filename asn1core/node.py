@@ -27,6 +27,7 @@ from .errors import (
     DepthExceeded,
     DerViolation,
     NodeLimitExceeded,
+    RestrictionViolation,
     TruncatedError,
 )
 from .length import INDEFINITE, check_length_canonical, decode_length, encode_length
@@ -38,6 +39,7 @@ __all__ = [
     "DEPTH_CEILING",
     "MAX_DEPTH",
     "MAX_NODES",
+    "BerRestrictions",
     "Defect",
     "Limits",
     "Node",
@@ -70,6 +72,27 @@ class Limits:
 
     max_depth: int = MAX_DEPTH
     max_nodes: int = MAX_NODES
+
+
+@dataclass(frozen=True, slots=True)
+class BerRestrictions:
+    """Restrictions a protocol places on BER that are neither BER's nor DER's.
+
+    ``definite_only`` refuses the indefinite length form; ``primitive_strings`` refuses the constructed
+    form of the universal string types (the set X.690 10.2 names for DER). Both are what RFC 3417
+    section 8 (1)-(2) requires of every SNMP message, and RFC 4511 section 5.1 of LDAP, while a long-form
+    length with more octets than needed stays legal (the RFC 3417 section 8.1 example uses one).
+
+    Only universal tags can be checked without a schema. An implicitly tagged OCTET STRING, such as
+    SNMP's ``[APPLICATION 0] IMPLICIT OCTET STRING``, sent constructed is the caller's to refuse.
+    A violation raises `RestrictionViolation`, whose ``rule`` uses the `DerViolation` vocabulary.
+    """
+
+    definite_only: bool = False
+    primitive_strings: bool = False
+
+
+_NO_RESTRICTIONS = BerRestrictions()
 
 
 class _Budget:
@@ -137,6 +160,7 @@ def decode(
     max_depth: int | None = None,
     lenient_values: bool = False,
     limits: Limits | None = None,
+    restrictions: BerRestrictions = _NO_RESTRICTIONS,
 ) -> tuple[Node, int]:
     """Parse one object, returning it and the offset just past its last octet.
 
@@ -159,6 +183,9 @@ def decode(
         NodeLimitExceeded: the document holds more than ``limits.max_nodes`` objects.
 
     ``max_depth``, when given, overrides ``limits.max_depth``.
+
+    ``restrictions`` narrows BER the way a protocol does (`BerRestrictions`); a violation raises
+    `RestrictionViolation`. Under ``der=True`` both restrictions already hold.
     """
     if offset >= len(buffer):
         raise TruncatedError("buffer is empty at the requested offset", offset=offset)
@@ -174,6 +201,7 @@ def decode(
             budget=_Budget(chosen.max_nodes),
             limit=None,
             lenient=lenient_values,
+            restrictions=restrictions,
         )
     except RecursionError:
         # The ceiling keeps this unreachable on a normal stack; a caller already deep in its own
@@ -193,6 +221,7 @@ def _parse(
     budget: _Budget,
     limit: int | None,
     lenient: bool = False,
+    restrictions: BerRestrictions = _NO_RESTRICTIONS,
 ) -> tuple[Node, int]:
     """Parse one object, bounded by ``limit`` when it is a child.
 
@@ -220,11 +249,29 @@ def _parse(
         raise DecodeError("UNIVERSAL 0 (end-of-contents) is not an element", offset=offset)
     length, content_start = decode_length(buffer, after_tag)
     length_octets = buffer[after_tag:content_start]
+    if (
+        restrictions.primitive_strings
+        and tag.constructed
+        and tag.is_universal()
+        and tag.number in _STRING_TAGS
+    ):
+        raise RestrictionViolation(
+            f"constructed encoding of universal string type {tag.number} is refused by the "
+            "caller's restrictions",
+            rule="constructed-string",
+            offset=offset,
+        )
 
     if length == INDEFINITE:
         if der:
             raise DerViolation(
                 "indefinite length is not permitted by DER",
+                rule="indefinite-length",
+                offset=after_tag,
+            )
+        if restrictions.definite_only:
+            raise RestrictionViolation(
+                "indefinite length is refused by the caller's restrictions",
                 rule="indefinite-length",
                 offset=after_tag,
             )
@@ -248,6 +295,7 @@ def _parse(
             budget=budget,
             limit=limit,
             lenient=lenient,
+            restrictions=restrictions,
         )
         return Node(tag=tag, raw=buffer[offset:end], children=children), end
 
@@ -285,6 +333,7 @@ def _parse(
             max_depth=max_depth,
             budget=budget,
             lenient=lenient,
+            restrictions=restrictions,
         )
         if cursor != content_end:
             # Unreachable while _parse honours limit, and a real check rather than an assert:
@@ -355,6 +404,7 @@ def _children_definite(
     max_depth: int,
     budget: _Budget,
     lenient: bool = False,
+    restrictions: BerRestrictions = _NO_RESTRICTIONS,
 ) -> tuple[tuple[Node, ...], int]:
     """Parse children until the parent's content is exactly consumed.
 
@@ -373,6 +423,7 @@ def _children_definite(
             budget=budget,
             limit=end,
             lenient=lenient,
+            restrictions=restrictions,
         )
         children.append(child)
     return tuple(children), cursor
@@ -388,6 +439,7 @@ def _children_indefinite(
     budget: _Budget,
     limit: int | None,
     lenient: bool = False,
+    restrictions: BerRestrictions = _NO_RESTRICTIONS,
 ) -> tuple[tuple[Node, ...], int]:
     """Parse children until an end-of-contents marker **at an object boundary**.
 
@@ -415,6 +467,7 @@ def _children_indefinite(
             budget=budget,
             limit=limit,
             lenient=lenient,
+            restrictions=restrictions,
         )
         children.append(child)
 

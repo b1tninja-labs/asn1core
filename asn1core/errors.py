@@ -93,6 +93,20 @@ class DerViolation(Asn1Error):
         self.offset = offset
 
 
+class RestrictionViolation(DecodeError):
+    """Legal BER that the caller's protocol forbids (`BerRestrictions`).
+
+    RFC 3417 section 8 refuses the indefinite length and the constructed form of simple types in SNMP;
+    RFC 4511 section 5.1 does the same for LDAP. Neither restriction is X.690's, so this is not a
+    `DerViolation`; it is a `DecodeError` because the protocol defines such a message as malformed.
+    ``rule`` uses the `DerViolation` vocabulary (``indefinite-length``, ``constructed-string``).
+    """
+
+    def __init__(self, message: str, *, rule: str, offset: int | None = None) -> None:
+        super().__init__(f"{message} [{rule}]", offset=offset)
+        self.rule = rule
+
+
 class BuildError(Asn1Error):
     """The builder was asked for something it will not encode.
 
