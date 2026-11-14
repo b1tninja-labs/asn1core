@@ -28,9 +28,11 @@ import hashlib
 from dataclasses import dataclass
 
 from .errors import CertificateError
+from .length import encode_length
 from .name import Name, parse_name
 from .node import Defect, Node, decode, iter_defects
-from .tag import Tag, TagClass
+from .oid import decode_oid, parse_oid_string
+from .tag import Tag, TagClass, encode_tag
 from .time import UTC_TIME_CEILING_YEAR, UTC_TIME_FLOOR_YEAR, check_generalized_time, check_utc_time
 
 __all__ = [
@@ -43,6 +45,7 @@ __all__ = [
     "subject",
     "subject_public_key_info",
     "tbs_certificate",
+    "tbs_without_extension",
     "validity",
     "validity_encoding_issue",
 ]
@@ -52,6 +55,8 @@ _INTEGER = Tag(2, False, TagClass.universal)
 _BIT_STRING = Tag(3, False, TagClass.universal)
 _UTC_TIME = Tag(23, False, TagClass.universal)
 _GENERALIZED_TIME = Tag(24, False, TagClass.universal)
+_OID = Tag(6, False, TagClass.universal)
+_EXTENSIONS_SLOT = Tag(3, True, TagClass.context)
 
 # RFC 5280 §4.1.2.1 defines v1, v2 and v3. A v4 document is not "newer than this library": the
 # fields below it may mean something else, so guessing at its structure is refused.
@@ -212,6 +217,68 @@ def certificate_parts(
         version=version,
         defects=document.defects,
     )
+
+
+def tbs_without_extension(
+    buffer: bytes, oid: str | tuple[int, ...], *, der: bool = True, lenient_values: bool = False
+) -> bytes:
+    """The certificate's TBSCertificate with exactly the extension ``oid`` deleted.
+
+    RFC 6962 section 3.2 paragraph 9: a log signs the precertificate's TBSCertificate "without the
+    signature and the poison extension", and the same TBSCertificate is rebuilt from the final
+    certificate "by extracting the TBSCertificate from it and deleting the SCT extension". The log hashed
+    a re-encoding, so the Extensions SEQUENCE, its ``[3]`` wrapper and the TBSCertificate get fresh
+    definite lengths; every other octet is the input's own.
+
+    A certificate without the extension gets its TBSCertificate back unchanged. Two refusals, each a
+    `CertificateError` with a ``rule``: ``duplicate-extension`` when ``oid`` occurs more than once
+    (which copy a log deleted is not this layer's guess; RFC 5280 4.2 forbids the duplicate), and
+    ``only-extension`` when it is the sole extension (RFC 5280 4.1 gives Extensions ``SIZE (1..MAX)``,
+    so an empty list is not an encoding, and dropping the field instead would be a second guess).
+    """
+    target = parse_oid_string(oid) if isinstance(oid, str) else tuple(oid)
+    document = signed_document_parts(
+        buffer, der=der, label="certificate", lenient_values=lenient_values
+    )
+    tbs = document.tbs
+    slots = [index for index, field in enumerate(tbs.children) if field.tag == _EXTENSIONS_SLOT]
+    if not slots:
+        return tbs.raw
+    if len(slots) > 1:
+        raise CertificateError("tbsCertificate carries more than one [3] extensions field")
+    slot = tbs.children[slots[0]]
+    if len(slot.children) != 1 or slot.children[0].tag != _SEQUENCE:
+        raise CertificateError("extensions is [3] EXPLICIT wrapping a SEQUENCE")
+    entries = slot.children[0].children
+    matches = []
+    for index, entry in enumerate(entries):
+        if entry.tag != _SEQUENCE or not entry.children or entry.children[0].tag != _OID:
+            raise CertificateError("an Extension is a SEQUENCE that starts with an OID")
+        if decode_oid(entry.children[0].payload or b"") == target:
+            matches.append(index)
+    if not matches:
+        return tbs.raw
+    dotted = ".".join(map(str, target))
+    if len(matches) > 1:
+        raise CertificateError(
+            f"extension {dotted} appears {len(matches)} times", rule="duplicate-extension"
+        )
+    if len(entries) == 1:
+        raise CertificateError(
+            f"extension {dotted} is the only extension; removing it leaves no encoding",
+            rule="only-extension",
+        )
+    kept = b"".join(entry.raw for index, entry in enumerate(entries) if index != matches[0])
+    sequence = _wrap(_SEQUENCE, kept)
+    wrapper = _wrap(_EXTENSIONS_SLOT, sequence)
+    body = b"".join(
+        wrapper if index == slots[0] else field.raw for index, field in enumerate(tbs.children)
+    )
+    return _wrap(tbs.tag, body)
+
+
+def _wrap(tag: Tag, content: bytes) -> bytes:
+    return encode_tag(tag) + encode_length(len(content)) + content
 
 
 def _read_version(slot: Node) -> int:

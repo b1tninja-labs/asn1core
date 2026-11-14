@@ -96,6 +96,7 @@ from .x509 import (
     subject,
     subject_public_key_info,
     tbs_certificate,
+    tbs_without_extension,
     validity,
     validity_encoding_issue,
 )
@@ -189,6 +190,7 @@ __all__ = [
     "subject",
     "subject_public_key_info",
     "tbs_certificate",
+    "tbs_without_extension",
     "time_tag_for",
     "validate_der",
     "validity",
