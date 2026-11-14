@@ -20,6 +20,7 @@ The rest is discipline about framing:
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 from .errors import (
@@ -43,9 +44,11 @@ __all__ = [
     "Defect",
     "Limits",
     "Node",
+    "content_offset",
     "decode",
     "encode_der",
     "iter_defects",
+    "offset_of",
 ]
 
 # Nesting limit. 10,000 levels is the corpus case, and CPython's own recursion limit is the
@@ -369,6 +372,43 @@ def _record_charset(node: Node, payload: bytes, *, offset: int) -> None:
                 rule=violation.rule or "printable-charset", message=str(violation), offset=offset
             ),
         )
+
+
+def content_offset(node: Node) -> int:
+    """The offset of ``node``'s first content octet within ``node.raw``: its tag and length octets.
+
+    Read from the octets themselves, so a long-form length with more octets than needed (legal BER,
+    RFC 3417 section 8 (1)) and the indefinite form are counted as they were sent.
+    """
+    _, after_tag = decode_tag(node.raw)
+    _, start = decode_length(node.raw, after_tag)
+    return start
+
+
+def offset_of(root: Node, path: Sequence[int]) -> int:
+    """The offset within ``root.raw`` of the descendant reached by the child indices in ``path``.
+
+    Children tile their parent's content in order, for definite and indefinite lengths alike, so the
+    position is the parent's content offset plus the sizes of the earlier siblings, with nothing
+    re-encoded. This is what a caller needs to splice or zero one field in place: RFC 3414 section
+    6.3.2 computes the USM MAC over the whole message with msgAuthenticationParameters set to zero
+    octets. A value nested inside an OCTET STRING is a separate decode; add ``content_offset`` of the
+    OCTET STRING to cross into it.
+
+    Raises:
+        IndexError: an index in ``path`` names no child.
+        ValueError: ``path`` continues below a primitive node.
+    """
+    node = root
+    position = 0
+    for depth, index in enumerate(path):
+        if node.payload is not None:
+            raise ValueError(f"path step {depth} descends into a primitive node")
+        if not 0 <= index < len(node.children):
+            raise IndexError(f"path step {depth}: index {index} of {len(node.children)} children")
+        position += content_offset(node) + sum(len(child.raw) for child in node.children[:index])
+        node = node.children[index]
+    return position
 
 
 def iter_defects(node: Node) -> tuple[Defect, ...]:

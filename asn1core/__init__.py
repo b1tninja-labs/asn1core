@@ -59,9 +59,11 @@ from .node import (
     Defect,
     Limits,
     Node,
+    content_offset,
     decode,
     encode_der,
     iter_defects,
+    offset_of,
 )
 from .oid import MAX_ARC_VALUE, MAX_OID_ARCS, check_oid, decode_oid, encode_oid, parse_oid_string
 from .stringprep import (
@@ -152,6 +154,7 @@ __all__ = [
     "check_printable_string",
     "check_set_of",
     "check_utc_time",
+    "content_offset",
     "decode",
     "decode_length",
     "decode_oid",
@@ -169,6 +172,7 @@ __all__ = [
     "map_characters",
     "names_equal",
     "normalize_value",
+    "offset_of",
     "parse_certificate",
     "parse_crl",
     "parse_csr",
