@@ -62,6 +62,7 @@ __all__ = [
     "printable_string",
     "raw",
     "sequence",
+    "set_by_tag",
     "set_of",
     "time",
     "tlv",
@@ -382,6 +383,43 @@ def set_of(*items: bytes) -> bytes:
     width = max((len(part) for part in parts), default=0)
     parts.sort(key=lambda part: part.ljust(width, b"\x00"))
     return tlv(_tag(17, constructed=True), b"".join(parts))
+
+
+def set_by_tag(*items: bytes) -> bytes:
+    """A SET (not a SET OF): components in the canonical order of their tags.
+
+    X.690 (02/2021) 10.3: "The encodings of the component values of a set value shall appear in an
+    order determined by their tags as specified in 8.6 of Rec. ITU-T X.680": universal class first,
+    then application, then context-specific, then private, and within a class ascending tag number.
+    The order is of the outermost tag, so the constructed bit and the length play no part, and a
+    high tag number is compared as a number. (`set_of` is the other rule, 11.6: by encoding.) The
+    components of a SET have distinct tags; two with one tag are refused. For an untagged CHOICE
+    component the tag is that of the alternative being encoded (10.3 NOTE), which is what the
+    encoded bytes carry.
+    """
+    parts = _parts(items)
+    keyed: list[tuple[tuple[int, int], bytes]] = []
+    seen: set[tuple[int, int]] = set()
+    for part in parts:
+        try:
+            node, end = decode(part)
+        except Asn1Error as exc:
+            raise BuildError(
+                f"a SET component is not one well-framed TLV: {exc}", rule="raw-framing"
+            ) from exc
+        if end != len(part):
+            raise BuildError("a SET component carries octets after its TLV", rule="raw-framing")
+        tag = node.tag
+        key = (int(tag.tag_class), tag.number)
+        if key in seen:
+            raise BuildError(
+                f"two SET components carry the tag {tag!r}; a SET's tags are distinct",
+                rule="set-duplicate-tag",
+            )
+        seen.add(key)
+        keyed.append((key, part))
+    keyed.sort(key=lambda entry: entry[0])
+    return tlv(_tag(17, constructed=True), b"".join(part for _, part in keyed))
 
 
 def explicit(number: int, content: bytes, *, tag_class: TagClass = TagClass.context) -> bytes:
