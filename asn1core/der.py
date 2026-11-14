@@ -24,11 +24,16 @@ from .errors import DerViolation
 from .node import Defect, Node, iter_defects
 
 __all__ = [
+    "IA5_ALPHABET",
+    "NUMERIC_ALPHABET",
     "PRINTABLE_ALPHABET",
+    "RESTRICTED_ALPHABETS",
+    "VISIBLE_ALPHABET",
     "check_bit_string",
     "check_boolean",
     "check_integer",
     "check_printable_string",
+    "check_restricted_string",
     "check_set_of",
     "der_violations",
     "validate_der",
@@ -186,6 +191,45 @@ def check_set_of(node: Node) -> None:
 PRINTABLE_ALPHABET = frozenset(
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 '()+,-./:=?"
 )
+
+
+# X.680 (02/2021) 41 Table 8 and 41.2 Table 9, read 2026-11-14. NumericString is Table 9: the digits
+# and SPACE. IA5String is registration entries 1 and 6 (the C0 controls and ISO 646 IRV graphics) plus
+# SPACE and DELETE, so every octet 00-7F. VisibleString is entry 6 plus SPACE, so 20-7E.
+NUMERIC_ALPHABET = frozenset("0123456789 ")
+IA5_ALPHABET = frozenset(chr(code) for code in range(0x80))
+VISIBLE_ALPHABET = frozenset(chr(code) for code in range(0x20, 0x7F))
+
+# tag number -> (type name, alphabet, rule); PrintableString keeps its own function and wording.
+RESTRICTED_ALPHABETS: dict[int, tuple[str, frozenset[str], str]] = {
+    18: ("NumericString", NUMERIC_ALPHABET, "numeric-charset"),
+    22: ("IA5String", IA5_ALPHABET, "ia5-charset"),
+    26: ("VisibleString", VISIBLE_ALPHABET, "visible-charset"),
+}
+
+
+def check_restricted_string(tag_number: int, content: bytes, *, offset: int | None = None) -> bytes:
+    """Return the content, having asserted every octet is a character of the type's alphabet.
+
+    The same kind of check as `check_printable_string`, for the other alphabets X.680 defines in one
+    octet each: NumericString (18), IA5String (22), VisibleString (26). A value outside the alphabet is
+    no value of the type, so the strict path refuses it and ``lenient_values`` records it. Any other tag
+    number is returned unchecked.
+    """
+    entry = RESTRICTED_ALPHABETS.get(tag_number)
+    if entry is None:
+        return content
+    name, alphabet, rule = entry
+    text = content.decode("latin-1")
+    bad = sorted({character for character in text if character not in alphabet})
+    if bad:
+        spelled = " ".join(f"{ord(character):02X}" for character in bad)
+        raise DerViolation(
+            f"{name} carries {len(bad)} character(s) outside its X.680 alphabet: {spelled}",
+            rule=rule,
+            offset=offset,
+        )
+    return content
 
 
 def check_printable_string(content: bytes, *, offset: int | None = None) -> bytes:

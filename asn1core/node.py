@@ -114,6 +114,9 @@ class _Budget:
 # CHARACTER STRING, a SEQUENCE-like type with no string form. ObjectDescriptor (7) is left out: it is a
 # tagged GraphicString whose own clause does not say, so refusing it would be a guess.
 _STRING_TAGS = frozenset({3, 4, 12, 18, 19, 20, 21, 22, 25, 26, 27, 28, 30})
+# Universal string types whose values are checked against an X.680 alphabet (PrintableString and
+# the alphabets of `der.RESTRICTED_ALPHABETS`).
+_ALPHABET_TAGS = frozenset({18, 19, 22, 26})
 
 
 @dataclass(frozen=True, slots=True)
@@ -355,17 +358,20 @@ def _parse(
     node = Node(tag=tag, raw=buffer[offset:content_end], payload=payload)
     if der:
         _der_value_check(tag, payload, node, offset=content_start, lenient=lenient)
-    elif lenient and tag.is_universal() and tag.number == 19:
+    elif lenient and tag.is_universal() and tag.number in _ALPHABET_TAGS:
         _record_charset(node, payload, offset=content_start)
     return node, content_end
 
 
 def _record_charset(node: Node, payload: bytes, *, offset: int) -> None:
     """Keep the octets and note the refusal the strict path would have made."""
-    from .der import check_printable_string
+    from .der import check_printable_string, check_restricted_string
 
     try:
-        check_printable_string(payload, offset=offset)
+        if node.tag.number == 19:
+            check_printable_string(payload, offset=offset)
+        else:
+            check_restricted_string(node.tag.number, payload, offset=offset)
     except DerViolation as violation:
         node.defects = (
             Defect(
@@ -528,6 +534,7 @@ def _der_value_check(
         check_boolean,
         check_integer,
         check_printable_string,
+        check_restricted_string,
         check_set_of,
     )
 
@@ -561,3 +568,10 @@ def _der_value_check(
             _record_charset(node, payload, offset=offset)
         else:
             check_printable_string(payload, offset=offset)
+    elif tag.number in _ALPHABET_TAGS:
+        # numeric-charset, ia5-charset, visible-charset (row dk.lenient-other-values): the same
+        # value-not-spelling refusal as PrintableString, for the other one-octet alphabets of X.680 41.
+        if lenient:
+            _record_charset(node, payload, offset=offset)
+        else:
+            check_restricted_string(tag.number, payload, offset=offset)

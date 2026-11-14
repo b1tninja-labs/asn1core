@@ -20,6 +20,7 @@ from asn1core import (
     certificate_parts,
     decode,
     der_violations,
+    encode_length,
     issuer,
     iter_defects,
     parse_certificate,
@@ -125,3 +126,32 @@ def test_der_violations_is_empty_for_canonical_der_and_lists_spelling_faults() -
 def test_der_violations_still_raises_for_framing_that_ber_refuses() -> None:
     with pytest.raises(Asn1Error):
         der_violations(bytes.fromhex("0402aa"))
+
+
+@pytest.mark.parametrize(
+    ("tag", "rule", "good", "bad"),
+    [
+        (18, "numeric-charset", b"0123 456789", b"12-34"),  # X.680 41.2 Table 9: digits and space
+        (22, "ia5-charset", bytes(range(0x80)), b"caf\xc3\xa9"),  # registers 1 and 6, SPACE, DELETE
+        (26, "visible-charset", bytes(range(0x20, 0x7F)), b"tab\there"),  # register 6 and SPACE
+    ],
+    ids=["NumericString", "IA5String", "VisibleString"],
+)
+def test_other_alphabets_refuse_strictly_and_report_leniently(
+    tag: int, rule: str, good: bytes, bad: bytes
+) -> None:
+    """X.680 (02/2021) 41 Table 8: NumericString, IA5String and VisibleString are defined by their
+    characters, so a value outside them is no value of the type (row ``dk.lenient-other-values``)."""
+
+    def tlv(content: bytes) -> bytes:
+        return bytes([tag]) + encode_length(len(content)) + content
+
+    assert decode(tlv(good), der=True)[0].payload == good
+    with pytest.raises(DerViolation) as raised:
+        decode(tlv(bad), der=True)
+    assert raised.value.rule == rule
+    node, _ = decode(tlv(bad), der=True, lenient_values=True)
+    assert node.payload == bad
+    assert [d.rule for d in iter_defects(node)] == [rule]
+    assert decode(tlv(bad))[0].defects == ()  # plain BER keeps the octets and says nothing
+    assert [d.rule for d in decode(tlv(bad), lenient_values=True)[0].defects] == [rule]
