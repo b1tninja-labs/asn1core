@@ -35,25 +35,48 @@ iPAddress is an OCTET STRING), for building the names a validator is meant to re
 from __future__ import annotations
 
 import ipaddress
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 
 from ..errors import BuildError
+from ..extensions import ExtensionError, parse_edi_party_name, parse_or_address
+from ..node import Node, decode
 from ..tag import Tag, TagClass
 from .names import Profile, check_ldh_labels, check_profile
-from .primitives import explicit, implicit, object_identifier, sequence, tlv, utf8_string
+from .primitives import (
+    explicit,
+    implicit,
+    integer,
+    numeric_string,
+    object_identifier,
+    printable_string,
+    raw,
+    sequence,
+    set_by_tag,
+    set_of,
+    tlv,
+    utf8_string,
+)
 
 __all__ = [
     "ID_ON_SMTP_UTF8_MAILBOX",
+    "common_name_attribute",
     "directory_name",
     "dns_name",
+    "edi_party_name",
+    "edi_party_name_general",
+    "extension_attribute",
     "general_names",
     "ip_address",
     "ip_constraint",
+    "or_address",
     "other_name",
+    "pds_parameter_attribute",
     "registered_id",
     "rfc822_name",
     "smtp_utf8_mailbox",
+    "terminal_type_attribute",
     "uri",
+    "x400_address",
 ]
 
 #: RFC 9598 Appendix A: ``id-on-SmtpUTF8Mailbox ::= { id-on 9 }`` with ``id-on ::= { id-pkix 8 }``.
@@ -349,3 +372,285 @@ def general_names(*names: bytes) -> bytes:
             rule="general-names-empty",
         )
     return sequence(*names)
+
+
+# ---- x400Address and ediPartyName (RFC 5280 4.2.1.6, Appendix A.1 and A.2) -----------------
+#
+# ORAddress is defined in the EXPLICIT TAGS module (A.1), so a tag on a CHOICE is explicit and a tag
+# on anything else says IMPLICIT where it is implicit. GeneralName is in the IMPLICIT module (A.2)
+# and ORAddress is a SEQUENCE, so ``[3]`` replaces its tag. The upper bounds are Appendix A.1's
+# "MUST be regarded as mandatory"; they are BuildError rule ``ub-size``. A bound is measured in
+# characters.
+
+_APPLICATION = TagClass.application
+_NUMERIC_CHARS = frozenset("0123456789 ")
+_PDS_PARAMETER_NUMBERS = frozenset({10, 11, 12, 13, 14, 15, 17, 18, 19, 20, 21})
+
+#: ``("numeric" | "printable", text)`` pins the alternative of an X.400 CHOICE; a bare ``str`` is
+#: numeric when it is only digits and spaces, printable otherwise.
+type OrString = str | tuple[str, str]
+
+
+def _bounded(value: object, what: str, low: int, high: int) -> str:
+    if not isinstance(value, str):
+        raise TypeError(f"{what} is a str, got {type(value).__name__}")
+    if not low <= len(value) <= high:
+        raise BuildError(
+            f"{what} is SIZE ({low}..{high}), found {len(value)} character(s) (RFC 5280 A.1)",
+            rule="ub-size",
+        )
+    return value
+
+
+def _printable(value: object, what: str, low: int, high: int) -> bytes:
+    return printable_string(_bounded(value, what, low, high))
+
+
+def _numeric(value: object, what: str, low: int, high: int) -> bytes:
+    text = _bounded(value, what, low, high)
+    if not set(text) <= _NUMERIC_CHARS:
+        raise BuildError(
+            f"{what} is a NumericString: digits and space only", rule="or-numeric-alphabet"
+        )
+    return numeric_string(text)
+
+
+def _teletex(value: object, what: str, low: int, high: int) -> bytes:
+    """TeletexString, encoded as Latin-1 (the reader decodes it as UTF-8, else Latin-1)."""
+    text = _bounded(value, what, low, high)
+    try:
+        return tlv(Tag(20, False, TagClass.universal), text.encode("latin-1"))
+    except UnicodeEncodeError as exc:
+        raise BuildError(
+            f"{what}: {exc.reason} at position {exc.start}", rule="string-encoding"
+        ) from exc
+
+
+def _or_choice(value: OrString, what: str, low: int, high: int) -> bytes:
+    if isinstance(value, tuple):
+        kind, text = value
+        if kind == "numeric":
+            return _numeric(text, what, low, high)
+        if kind == "printable":
+            return _printable(text, what, low, high)
+        raise ValueError(f"{what}: the alternative is 'numeric' or 'printable', not {kind!r}")
+    if set(value) <= _NUMERIC_CHARS:
+        return _numeric(value, what, low, high)
+    return _printable(value, what, low, high)
+
+
+def _country(value: OrString) -> bytes:
+    """``CountryName ::= [APPLICATION 1] CHOICE { x121-dcc-code NumericString (SIZE (3)),
+    iso-3166-alpha2-code PrintableString (SIZE (2)) }``."""
+    if isinstance(value, tuple):
+        kind, text = value
+    else:
+        kind, text = ("numeric" if value.isdigit() else "printable"), value
+    if kind == "numeric":
+        inner = _numeric(text, "CountryName", 3, 3)
+    else:
+        inner = _printable(text, "CountryName", 2, 2)
+    return explicit(1, inner, tag_class=_APPLICATION)
+
+
+def _personal_name(
+    surname: str | None, given: str | None, initials: str | None, generation: str | None
+) -> bytes | None:
+    if surname is None:
+        if given is not None or initials is not None or generation is not None:
+            raise BuildError(
+                "a PersonalName requires its surname (RFC 5280 A.1)", rule="or-personal-name"
+            )
+        return None
+    parts = [implicit(0, _printable(surname, "surname", 1, 40))]
+    for number, value, what, high in (
+        (1, given, "given-name", 16),
+        (2, initials, "initials", 5),
+        (3, generation, "generation-qualifier", 3),
+    ):
+        if value is not None:
+            parts.append(implicit(number, _printable(value, what, 1, high)))
+    return implicit(5, set_by_tag(*parts))
+
+
+def or_address(
+    *,
+    country: OrString | None = None,
+    administration_domain: OrString | None = None,
+    network_address: str | None = None,
+    terminal_identifier: str | None = None,
+    private_domain: OrString | None = None,
+    organization_name: str | None = None,
+    numeric_user_identifier: str | None = None,
+    surname: str | None = None,
+    given_name: str | None = None,
+    initials: str | None = None,
+    generation_qualifier: str | None = None,
+    organizational_units: Sequence[str] = (),
+    domain_defined: Sequence[tuple[str, str]] = (),
+    extension_attributes: Sequence[bytes] = (),
+) -> bytes:
+    """``ORAddress`` (RFC 5280 A.1), as a universal SEQUENCE; `x400_address` tags it ``[3]``.
+
+    Every keyword is one OPTIONAL component; an empty sequence omits the component. ``country`` is
+    numeric (``"840"``, SIZE (3)) when it is all digits and PrintableString (``"US"``, SIZE (2))
+    otherwise. ``extension_attributes`` are `extension_attribute` encodings and are put in DER SET OF
+    order. Each ub-* bound is a BuildError with rule ``ub-size``.
+    """
+    standard: list[bytes | None] = []
+    if country is not None:
+        standard.append(_country(country))
+    if administration_domain is not None:
+        standard.append(
+            explicit(
+                2,
+                _or_choice(administration_domain, "AdministrationDomainName", 0, 16),
+                tag_class=_APPLICATION,
+            )
+        )
+    if network_address is not None:
+        standard.append(implicit(0, _numeric(network_address, "NetworkAddress", 1, 16)))
+    if terminal_identifier is not None:
+        standard.append(implicit(1, _printable(terminal_identifier, "TerminalIdentifier", 1, 24)))
+    if private_domain is not None:
+        standard.append(explicit(2, _or_choice(private_domain, "PrivateDomainName", 1, 16)))
+    if organization_name is not None:
+        standard.append(implicit(3, _printable(organization_name, "OrganizationName", 1, 64)))
+    if numeric_user_identifier is not None:
+        standard.append(
+            implicit(4, _numeric(numeric_user_identifier, "NumericUserIdentifier", 1, 32))
+        )
+    standard.append(_personal_name(surname, given_name, initials, generation_qualifier))
+    if organizational_units:
+        if len(organizational_units) > 4:
+            raise BuildError(
+                f"OrganizationalUnitNames is SIZE (1..4), found {len(organizational_units)}",
+                rule="ub-size",
+            )
+        units = [_printable(u, "OrganizationalUnitName", 1, 32) for u in organizational_units]
+        standard.append(implicit(6, sequence(*units)))
+    parts: list[bytes | None] = [sequence(*standard)]
+    if domain_defined:
+        if len(domain_defined) > 4:
+            raise BuildError(
+                f"BuiltInDomainDefinedAttributes is SIZE (1..4), found {len(domain_defined)}",
+                rule="ub-size",
+            )
+        pairs = [
+            sequence(
+                _printable(kind, "domain-defined attribute type", 1, 8),
+                _printable(text, "domain-defined attribute value", 1, 128),
+            )
+            for kind, text in domain_defined
+        ]
+        parts.append(sequence(*pairs))
+    if extension_attributes:
+        if len(extension_attributes) > 256:
+            raise BuildError(
+                f"ExtensionAttributes is SIZE (1..256), found {len(extension_attributes)}",
+                rule="ub-size",
+            )
+        parts.append(set_of(*extension_attributes))
+    return sequence(*parts)
+
+
+def extension_attribute(number: int, encoded_value: bytes) -> bytes:
+    """``ExtensionAttribute ::= SEQUENCE { type [0] IMPLICIT INTEGER (0..256), value [1] ANY }``.
+
+    ``encoded_value`` is the one TLV the attribute type defines (`common_name_attribute` and the
+    other helpers below build the common ones); it is wrapped in ``[1]``, which is explicit.
+    """
+    if not isinstance(number, int) or isinstance(number, bool):
+        raise TypeError(f"an extension-attribute-type is an int, got {type(number).__name__}")
+    if not 0 <= number <= 256:
+        raise BuildError(
+            f"extension-attribute-type is (0..256), found {number} (RFC 5280 A.1)", rule="ub-size"
+        )
+    return sequence(implicit(0, integer(number)), explicit(1, raw(encoded_value)))
+
+
+def common_name_attribute(text: str) -> bytes:
+    """Extension attribute 1: ``CommonName ::= PrintableString (SIZE (1..64))``."""
+    return extension_attribute(1, _printable(text, "CommonName", 1, 64))
+
+
+def terminal_type_attribute(value: int) -> bytes:
+    """Extension attribute 23: ``TerminalType ::= INTEGER (0..ub-integer-options)``."""
+    if not 0 <= value <= 256:
+        raise BuildError(f"TerminalType is (0..256), found {value}", rule="ub-size")
+    return extension_attribute(23, integer(value))
+
+
+def pds_parameter_attribute(
+    number: int, *, printable: str | None = None, teletex: str | None = None
+) -> bytes:
+    """A ``PDSParameter`` extension attribute (types 10 to 15 and 17 to 21), each string 1..30."""
+    if number not in _PDS_PARAMETER_NUMBERS:
+        raise BuildError(
+            f"extension attribute {number} is not a PDSParameter type", rule="or-attribute-type"
+        )
+    parts = []
+    if printable is not None:
+        parts.append(_printable(printable, "PDSParameter printable-string", 1, 30))
+    if teletex is not None:
+        parts.append(_teletex(teletex, "PDSParameter teletex-string", 1, 30))
+    return extension_attribute(number, set_by_tag(*parts))
+
+
+def _sequence_node(encoded: bytes, what: str) -> tuple[bytes, Node]:
+    data = raw(encoded)
+    node, _ = decode(data, der=True)
+    if node.tag != Tag(16, True, TagClass.universal):
+        raise BuildError(f"{what} is a SEQUENCE, found {node.tag!r}", rule="or-address")
+    return data, node
+
+
+def x400_address(encoded_or_address: bytes) -> bytes:
+    """``x400Address [3] ORAddress``, implicit: the tag replaces the SEQUENCE's.
+
+    ``encoded_or_address`` is the universal SEQUENCE `or_address` returns. It is read back with the
+    same reader a certificate consumer uses, so bytes from another source are held to Appendix A.1
+    too.
+    """
+    data, node = _sequence_node(encoded_or_address, "an ORAddress")
+    try:
+        parse_or_address(node)
+    except ExtensionError as exc:
+        raise BuildError(f"not an ORAddress: {exc}", rule=exc.rule or "or-address") from exc
+    return implicit(3, data)
+
+
+def _directory_string(value: str | bytes, what: str) -> bytes:
+    if isinstance(value, str):
+        if not value:
+            raise BuildError(f"{what} is a DirectoryString, SIZE (1..MAX)", rule="ub-size")
+        return utf8_string(value)
+    data = raw(value)
+    node, _ = decode(data, der=True)
+    if node.tag.tag_class != TagClass.universal or node.tag.number not in {12, 19, 20, 28, 30}:
+        raise BuildError(
+            f"{what} is a DirectoryString alternative, found {node.tag!r}", rule="or-address"
+        )
+    return data
+
+
+def edi_party_name(party_name: str | bytes, name_assigner: str | bytes | None = None) -> bytes:
+    """``EDIPartyName ::= SEQUENCE { nameAssigner [0] DirectoryString OPTIONAL, partyName [1]
+    DirectoryString }``; DirectoryString is a CHOICE, so both tags are explicit.
+
+    A ``str`` becomes a UTF8String; bytes are one already-encoded DirectoryString alternative.
+    """
+    assigner = None
+    if name_assigner is not None:
+        assigner = explicit(0, _directory_string(name_assigner, "nameAssigner"))
+    return sequence(assigner, explicit(1, _directory_string(party_name, "partyName")))
+
+
+def edi_party_name_general(encoded_edi_party_name: bytes) -> bytes:
+    """``ediPartyName [5] EDIPartyName``, implicit: the tag replaces the SEQUENCE's."""
+    data, node = _sequence_node(encoded_edi_party_name, "an EDIPartyName")
+    try:
+        parse_edi_party_name(node)
+    except ExtensionError as exc:
+        raise BuildError(f"not an EDIPartyName: {exc}", rule=exc.rule or "or-address") from exc
+    return implicit(5, data)
