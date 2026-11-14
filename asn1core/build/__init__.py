@@ -6,7 +6,7 @@ is never written, an INTEGER is minimal two's complement, a BIT STRING's unused 
 caller asks for something with no canonical DER the answer is a `BuildError` naming the rule, not a
 quiet fix.
 
-Three layers, each importable on its own:
+The modules, each importable on its own:
 
 * `primitives` - one function per ASN.1 type, each returning a complete TLV: `integer`, `boolean`,
   `object_identifier`, `octet_string`, `bit_string`, `named_bit_string`, the string types, `time`,
@@ -17,6 +17,8 @@ Three layers, each importable on its own:
 * `names`, `general_names`, `extensions` - `Name`, the RFC 9549 / RFC 9598 internationalized name
   forms, and `ExtensionSpec` with the RFC 5280 extension builders, the `critical` flag decided in one
   place.
+* `algorithms` - `RSASSA-PSS-params` and its `AlgorithmIdentifier` (RFC 4055 3.1), every DEFAULT
+  field omitted as the RFC requires of a signer.
 * `certificate`, `crl`, `csr` - `tbs_certificate` / `certificate`, `tbs_cert_list` /
   `certificate_list`, `certification_request_info` / `certification_request`, and the RFC 9925
   unsigned certificate. **None of them signs.** Each returns the to-be-signed bytes, the caller signs
@@ -32,6 +34,7 @@ tests in `tests/test_build_*.py` read each one back through them and through `cr
 
 from __future__ import annotations
 
+from .algorithms import ID_MGF1, ID_RSASSA_PSS, PSS_HASHES, rsassa_pss, rsassa_pss_params
 from .certificate import (
     ID_ALG_UNSIGNED,
     algorithm_identifier,
@@ -59,8 +62,10 @@ from .extensions import (
     ID_AD_OCSP,
     ID_AD_TIME_STAMPING,
     ID_QT_CPS,
+    ID_QT_UNOTICE,
     KEY_USAGE_BITS,
     NO_REV_AVAIL_OID,
+    PRIVATE_KEY_USAGE_PERIOD_OID,
     REASON_CODES,
     ExtensionSpec,
     access_description,
@@ -69,6 +74,7 @@ from .extensions import (
     basic_constraints,
     certificate_issuer,
     certificate_policies,
+    cps_qualifier,
     crl_distribution_points,
     crl_number,
     delta_crl_indicator,
@@ -88,10 +94,12 @@ from .extensions import (
     policy_constraints,
     policy_information,
     policy_mappings,
+    private_key_usage_period,
     reason_code,
     subject_alt_name,
     subject_info_access,
     subject_key_identifier,
+    user_notice_qualifier,
 )
 from .general_names import (
     ID_ON_SMTP_UTF8_MAILBOX,
@@ -124,6 +132,7 @@ from .primitives import (
     enumerated,
     explicit,
     generalized_time,
+    generalized_time_fraction,
     ia5_string,
     implicit,
     integer,
@@ -151,12 +160,17 @@ __all__ = [
     "ID_AD_OCSP",
     "ID_AD_TIME_STAMPING",
     "ID_ALG_UNSIGNED",
+    "ID_MGF1",
     "ID_ON_SMTP_UTF8_MAILBOX",
     "ID_PKCS9_EXTENSION_REQUEST",
     "ID_QT_CPS",
+    "ID_QT_UNOTICE",
     "ID_RDNA_UNSIGNED",
+    "ID_RSASSA_PSS",
     "KEY_USAGE_BITS",
     "NO_REV_AVAIL_OID",
+    "PRIVATE_KEY_USAGE_PERIOD_OID",
+    "PSS_HASHES",
     "REASON_CODES",
     "AttributeType",
     "ExtensionSpec",
@@ -176,6 +190,7 @@ __all__ = [
     "certificate_policies",
     "certification_request",
     "certification_request_info",
+    "cps_qualifier",
     "crl_distribution_points",
     "crl_number",
     "csr_attribute",
@@ -194,6 +209,7 @@ __all__ = [
     "general_names",
     "general_subtree",
     "generalized_time",
+    "generalized_time_fraction",
     "ia5_string",
     "implicit",
     "inhibit_any_policy",
@@ -219,6 +235,7 @@ __all__ = [
     "policy_information",
     "policy_mappings",
     "printable_string",
+    "private_key_usage_period",
     "raw",
     "rdn",
     "reason_code",
@@ -226,6 +243,8 @@ __all__ = [
     "revoked_entry",
     "rfc822_name",
     "rsa_public_key",
+    "rsassa_pss",
+    "rsassa_pss_params",
     "sequence",
     "set_of",
     "smtp_utf8_mailbox",
@@ -241,6 +260,7 @@ __all__ = [
     "unsigned_issuer",
     "unsigned_tbs_certificate",
     "uri",
+    "user_notice_qualifier",
     "utc_time",
     "utf8_string",
     "visible_string",

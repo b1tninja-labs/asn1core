@@ -50,6 +50,7 @@ __all__ = [
     "enumerated",
     "explicit",
     "generalized_time",
+    "generalized_time_fraction",
     "ia5_string",
     "implicit",
     "integer",
@@ -311,6 +312,37 @@ def generalized_time(value: datetime.datetime) -> bytes:
         return tlv(_tag(24), encode_generalized_time(value))
     except (ValueError, TypeError) as exc:
         raise BuildError(str(exc), rule="time") from exc
+
+
+def generalized_time_fraction(value: datetime.datetime) -> bytes:
+    """GeneralizedTime with the fraction of a second the datetime carries, in its one DER form.
+
+    For the places outside a certificate that allow sub-second precision, such as RFC 3161
+    ``TSTInfo.genTime`` (RFC 3161 2.4.2: the syntax "can include fraction-of-second details" without
+    the RFC 5280 restriction). `generalized_time` keeps refusing a fraction, because RFC 5280
+    4.1.2.5.2 says certificate GeneralizedTime "MUST NOT include fractional seconds".
+
+    The DER rules, Rec. ITU-T X.690 (02/2021) §11.7.1-11.7.4: the encoding ends in "Z", the seconds
+    element is always present, the decimal point is ".", and "the fractional-seconds elements, if
+    present, shall omit all trailing zeros; if the elements correspond to 0, they shall be wholly
+    omitted, and the decimal point element also shall be omitted" (§11.7.3). So a datetime with no
+    microseconds encodes exactly as `generalized_time` does. Precision is the datetime's: at most six
+    fraction digits.
+    """
+    if not isinstance(value, datetime.datetime):
+        raise TypeError(f"GeneralizedTime needs a datetime, got {type(value).__name__}")
+    if value.tzinfo is None:
+        raise BuildError(
+            "GeneralizedTime: a naive datetime has no offset to guess; make it aware first",
+            rule="time",
+        )
+    moment = value.astimezone(datetime.UTC)
+    whole = generalized_time(moment.replace(microsecond=0))
+    fraction = f"{moment.microsecond:06d}".rstrip("0")
+    if not fraction:
+        return whole
+    stamp = whole[2:-1] + b"." + fraction.encode("ascii") + b"Z"
+    return tlv(_tag(24), stamp)
 
 
 def time(value: datetime.datetime) -> bytes:

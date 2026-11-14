@@ -48,8 +48,12 @@ DER ("the corresponding ASN.1 DER encoded structure is the value of the octet st
 RFC 5280 §4.2). Extensions this module has no typed builder for (RFC 3779 resources, TNAuthList, the
 CT poison) go through `extension()` with the caller's own encoding.
 
-Not built, and listed in ROADMAP: privateKeyUsagePeriod, subjectDirectoryAttributes, UserNotice
-policy qualifiers, and the x400Address and ediPartyName forms of GeneralName.
+The two RFC 5280 4.2.1.4 policy qualifiers are built by `cps_qualifier` and `user_notice_qualifier`
+and passed to `policy_information`; `private_key_usage_period` builds the ISO extension RFC 5280 keeps
+only in its A.2 module.
+
+Not built, and listed in ROADMAP: subjectDirectoryAttributes, and the x400Address and ediPartyName
+forms of GeneralName.
 """
 
 from __future__ import annotations
@@ -66,6 +70,7 @@ from ..oid import parse_oid_string
 from .general_names import general_names
 from .names import Profile, check_profile
 from .primitives import (
+    bmp_string,
     boolean,
     default,
     enumerated,
@@ -79,6 +84,8 @@ from .primitives import (
     object_identifier,
     octet_string,
     sequence,
+    utf8_string,
+    visible_string,
 )
 
 __all__ = [
@@ -88,8 +95,10 @@ __all__ = [
     "ID_AD_OCSP",
     "ID_AD_TIME_STAMPING",
     "ID_QT_CPS",
+    "ID_QT_UNOTICE",
     "KEY_USAGE_BITS",
     "NO_REV_AVAIL_OID",
+    "PRIVATE_KEY_USAGE_PERIOD_OID",
     "REASON_CODES",
     "ExtensionSpec",
     "access_description",
@@ -98,6 +107,7 @@ __all__ = [
     "basic_constraints",
     "certificate_issuer",
     "certificate_policies",
+    "cps_qualifier",
     "crl_distribution_points",
     "crl_number",
     "delta_crl_indicator",
@@ -117,10 +127,12 @@ __all__ = [
     "policy_constraints",
     "policy_information",
     "policy_mappings",
+    "private_key_usage_period",
     "reason_code",
     "subject_alt_name",
     "subject_info_access",
     "subject_key_identifier",
+    "user_notice_qualifier",
 ]
 
 _CE = (2, 5, 29)
@@ -129,6 +141,9 @@ _PE = (1, 3, 6, 1, 5, 5, 7, 1)
 #: RFC 5280 A.2: ``anyPolicy ::= { id-ce-certificatePolicies 0 }``.
 ANY_POLICY = (*_CE, 32, 0)
 ID_QT_CPS = (1, 3, 6, 1, 5, 5, 7, 2, 1)
+ID_QT_UNOTICE = (1, 3, 6, 1, 5, 5, 7, 2, 2)
+#: ``id-ce-privateKeyUsagePeriod ::= { id-ce 16 }`` (RFC 5280 A.2).
+PRIVATE_KEY_USAGE_PERIOD_OID = (*_CE, 16)
 ID_AD_OCSP = (1, 3, 6, 1, 5, 5, 7, 48, 1)
 ID_AD_CA_ISSUERS = (1, 3, 6, 1, 5, 5, 7, 48, 2)
 ID_AD_TIME_STAMPING = (1, 3, 6, 1, 5, 5, 7, 48, 3)
@@ -370,12 +385,101 @@ def name_constraints(
     return _typed((*_CE, 30), body, critical, True, "critical")
 
 
-def policy_information(policy: str | tuple[int, ...], *, cps_uri: str | None = None) -> bytes:
-    """``PolicyInformation``, with the CPS pointer qualifier if given (the UserNotice one is not built)."""
-    qualifiers = None
-    if cps_uri is not None:
-        qualifiers = sequence(sequence(object_identifier(ID_QT_CPS), ia5_string(cps_uri)))
-    return sequence(object_identifier(policy), qualifiers)
+def policy_information(
+    policy: str | tuple[int, ...],
+    *,
+    cps_uri: str | None = None,
+    qualifiers: Iterable[bytes] = (),
+) -> bytes:
+    """``PolicyInformation``: the policy OID and, if any are given, ``policyQualifiers``.
+
+    ``qualifiers`` are `PolicyQualifierInfo` values from `cps_qualifier` and `user_notice_qualifier`,
+    kept in the order given (the field is a SEQUENCE OF). ``cps_uri`` is shorthand for a leading
+    `cps_qualifier`. With neither, the OPTIONAL field is absent: "SIZE (1..MAX)" (RFC 5280 4.2.1.4)
+    leaves no room for an empty one.
+    """
+    built = [cps_qualifier(cps_uri)] if cps_uri is not None else []
+    built.extend(qualifiers)
+    return sequence(object_identifier(policy), sequence(*built) if built else None)
+
+
+def cps_qualifier(uri: str) -> bytes:
+    """``PolicyQualifierInfo { id-qt-cps, CPSuri }`` with ``CPSuri ::= IA5String`` (RFC 5280 4.2.1.4)."""
+    return sequence(object_identifier(ID_QT_CPS), ia5_string(uri))
+
+
+DisplayTextEncoding = Literal["utf8", "ia5", "visible", "bmp"]
+_DISPLAY_TEXT = {
+    "utf8": utf8_string,
+    "ia5": ia5_string,
+    "visible": visible_string,
+    "bmp": bmp_string,
+}
+
+
+def _display_text(text: str, encoding: DisplayTextEncoding, what: str) -> bytes:
+    """``DisplayText``: a CHOICE of four string types, each ``SIZE (1..200)`` (RFC 5280 4.2.1.4)."""
+    if encoding not in _DISPLAY_TEXT:
+        raise BuildError(
+            f"{what}: DisplayText is utf8, ia5, visible or bmp, not {encoding!r}",
+            rule="display-text-encoding",
+        )
+    if not isinstance(text, str):
+        raise TypeError(f"{what} needs a str, got {type(text).__name__}")
+    # SIZE counts characters; a BMPString character is one UTF-16 code unit, which for the BMP-only
+    # text bmp_string accepts is one code point, so len() is the count for every alternative.
+    if not 1 <= len(text) <= 200:
+        raise BuildError(
+            f"{what}: DisplayText is SIZE (1..200), got {len(text)} characters",
+            rule="display-text-size",
+        )
+    return _DISPLAY_TEXT[encoding](text)
+
+
+def user_notice_qualifier(
+    explicit_text: str | None = None,
+    *,
+    organization: str | None = None,
+    notice_numbers: Iterable[int] | None = None,
+    encoding: DisplayTextEncoding = "utf8",
+    organization_encoding: DisplayTextEncoding = "utf8",
+) -> bytes:
+    """``PolicyQualifierInfo { id-qt-unotice, UserNotice }`` (RFC 5280 4.2.1.4).
+
+    ``UserNotice ::= SEQUENCE { noticeRef NoticeReference OPTIONAL, explicitText DisplayText OPTIONAL }``
+    and ``NoticeReference ::= SEQUENCE { organization DisplayText, noticeNumbers SEQUENCE OF INTEGER }``.
+    ``organization`` makes the noticeRef; ``notice_numbers`` without it has nowhere to go and is
+    refused. RFC 5280 says conforming CAs "SHOULD NOT use the noticeRef option" - a SHOULD, so it is
+    built when asked for.
+
+    For ``explicitText`` the RFC says "Conforming CAs SHOULD use the UTF8String encoding for
+    explicitText, but MAY use IA5String. Conforming CAs MUST NOT encode explicitText as VisibleString
+    or BMPString", so ``encoding`` is ``"utf8"`` or ``"ia5"``. The text is not normalised: the NFC and
+    no-control-character SHOULDs are the caller's, and a builder that rewrote text would sign
+    something other than what it was given.
+    """
+    if encoding in ("visible", "bmp"):
+        raise BuildError(
+            "explicitText MUST NOT be VisibleString or BMPString (RFC 5280 4.2.1.4)",
+            rule="explicit-text-encoding",
+        )
+    notice_ref = None
+    if organization is not None:
+        numbers = list(notice_numbers or ())
+        for number in numbers:
+            if not isinstance(number, int) or isinstance(number, bool):
+                raise TypeError(f"noticeNumbers are INTEGERs, got {number!r}")
+        notice_ref = sequence(
+            _display_text(organization, organization_encoding, "organization"),
+            sequence(*(integer(number) for number in numbers)),
+        )
+    elif notice_numbers is not None:
+        raise BuildError(
+            "noticeNumbers belong to a NoticeReference, which needs an organization",
+            rule="notice-reference",
+        )
+    text = None if explicit_text is None else _display_text(explicit_text, encoding, "explicitText")
+    return sequence(object_identifier(ID_QT_UNOTICE), sequence(notice_ref, text))
 
 
 def certificate_policies(*policies: bytes, critical: bool | None = None) -> ExtensionSpec:
@@ -444,6 +548,35 @@ def no_rev_avail(*, critical: bool | None = None) -> ExtensionSpec:
     published, so it must not appear in a CA certificate or beside a CRL or OCSP pointer; those
     cross-checks are made by `certificate.tbs_certificate`, which can see the other extensions."""
     return _typed(NO_REV_AVAIL_OID, null(), critical, False, "non-critical")
+
+
+def private_key_usage_period(
+    *,
+    not_before: datetime.datetime | None = None,
+    not_after: datetime.datetime | None = None,
+    critical: bool | None = None,
+) -> ExtensionSpec:
+    """``PrivateKeyUsagePeriod ::= SEQUENCE { notBefore [0] GeneralizedTime OPTIONAL, notAfter [1]
+    GeneralizedTime OPTIONAL }``, implicitly tagged (RFC 5280 A.2, "DEFINITIONS IMPLICIT TAGS").
+
+    RFC 5280 removed the section that described it ("Use of this ISO standard extension is neither
+    deprecated nor recommended for use in the Internet PKI", 5280 section 1) and kept only the ASN.1,
+    so the rules here are RFC 3280 4.2.1.4's: CAs "MUST NOT generate certificates with private key
+    usage period extensions unless at least one of the two components is present and the extension
+    is non-critical", and the times are GeneralizedTime "as defined in section 4.1.2.5.2" - whole
+    seconds, Zulu, which `generalized_time` enforces. An empty value is refused. Non-critical is the
+    default but, since RFC 5280 states no mandate, not recorded as one.
+    """
+    if not_before is None and not_after is None:
+        raise BuildError(
+            "a PrivateKeyUsagePeriod needs notBefore or notAfter (RFC 3280 4.2.1.4)",
+            rule="private-key-usage-period-empty",
+        )
+    body = sequence(
+        implicit(0, generalized_time(not_before)) if not_before is not None else None,
+        implicit(1, generalized_time(not_after)) if not_after is not None else None,
+    )
+    return _typed(PRIVATE_KEY_USAGE_PERIOD_OID, body, critical, False)
 
 
 def _reason_flags(reasons: Iterable[str | int]) -> bytes:
