@@ -242,3 +242,24 @@ def test_error_hierarchy_separates_policy_from_parse_failure() -> None:
     with pytest.raises(DecodeError) as parse_case:
         decode(bytes.fromhex("30040102"))
     assert parse_case.value.offset is not None
+
+
+def test_a_padding_group_before_a_high_tag_number_is_refused() -> None:
+    """X.690 (02/2021) 8.1.2.4.2 c): bits 7 to 1 of the first subsequent octet "shall not all be
+    zero", whatever the number (row ``dk.tag-minimal-ber``). `1F 80 1F` is 31 spelled with a padding
+    group, which `number < 31` alone does not catch; `1F 1F` is the one canonical spelling of 31."""
+    from asn1core import DecodeError, DerViolation, decode
+
+    assert decode(bytes.fromhex("1f1f00"))[0].tag.number == 31
+    assert decode(bytes.fromhex("1f810000"))[0].tag.number == 128  # first group 01: canonical
+    for spelling in ("1f801f00", "1f80801f00", "1f80810000"):
+        raw = bytes.fromhex(spelling)
+        with pytest.raises(DecodeError) as plain:
+            decode(raw)
+        assert plain.value.offset == 0
+        with pytest.raises(DerViolation) as strict:
+            decode(raw, der=True)
+        assert strict.value.rule == "tag-number-not-minimal"
+    for number_below_31 in ("1f0200", "1f800200"):  # X.690 8.1.2.2: 0 to 30 is one octet
+        with pytest.raises(DecodeError):
+            decode(bytes.fromhex(number_below_31))

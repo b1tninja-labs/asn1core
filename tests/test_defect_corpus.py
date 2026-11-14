@@ -100,12 +100,20 @@ def test_tag_p_1_is_private_not_context() -> None:
     assert (tag.number, tag.tag_class, tag.constructed) == (1, TagClass.private, False)
 
 
-def test_tag_nonminimal_is_accepted_by_ber_and_refused_by_der() -> None:
-    """tag-nonminimal: 9F 80 01 is a base-128 number carrying a leading zero group."""
-    tag, _ = decode_tag(bytes.fromhex("9f8001"))
-    assert tag == Tag(1, constructed=False, tag_class=TagClass.context)
-    with pytest.raises(DerViolation):
+def test_tag_nonminimal_is_refused_by_ber_and_by_der() -> None:
+    """tag-nonminimal: 9F 80 01 is a base-128 number carrying a leading zero group.
+
+    X.690 (02/2021) 8.1.2.4.2 c) is a shall-rule of the BER encoding itself, and 8.1.2.2 gives numbers
+    0 to 30 one octet, so BER refuses it (row ``dk.tag-minimal-ber``). An earlier version of this test,
+    and of the VECTORS.md row, said BER must accept it; the clause they cite says otherwise.
+    """
+    with pytest.raises(DecodeError):
+        decode_tag(bytes.fromhex("9f8001"))
+    with pytest.raises(DerViolation) as strict:
         decode_tag(bytes.fromhex("9f8001"), der=True)
+    assert strict.value.rule == "tag-number-not-minimal"
+    tag, _ = decode_tag(bytes.fromhex("9f8100"))  # 128, first group 01: canonical
+    assert tag == Tag(128, constructed=False, tag_class=TagClass.context)
 
 
 # ---------------------------------------------------------------------------

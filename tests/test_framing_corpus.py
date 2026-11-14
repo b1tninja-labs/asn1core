@@ -303,15 +303,6 @@ def _with_serial_tag(name: str, tag: bytes) -> tuple[bytes, int]:
     return mutant, start
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "DEFECT (reported, not fixed here): decode(der=False) accepts all three spellings and reads INTEGER, "
-        "though X.690 8.1.2.2 (single octet for 0..30) and 8.1.2.4.2 c) (no leading zero group) are shall-rules "
-        "of BER itself, cryptography refuses them, and decode()'s own docstring lists a non-minimal tag number "
-        "under DecodeError. Only der=True refuses, with DerViolation."
-    ),
-)
 @pytest.mark.parametrize(("label", "tag"), NON_MINIMAL_TAGS, ids=[t[0] for t in NON_MINIMAL_TAGS])
 @pytest.mark.parametrize("name", CERTIFICATES)
 def test_a_non_minimal_tag_number_is_refused_at_the_identifier(

@@ -117,14 +117,15 @@ def decode_tag(buffer: bytes, offset: int = 0, *, der: bool = False) -> tuple[Ta
     Args:
         buffer: the bytes to read from.
         offset: where the identifier starts.
-        der: refuse a non-minimal high-tag-number form instead of tolerating it.
+        der: report a non-minimal high-tag-number form as a `DerViolation` rather than a
+            `DecodeError`; BER refuses it too (X.690 8.1.2.2, 8.1.2.4.2 c)).
 
     Raises:
         TruncatedError: the buffer ends inside the identifier, including a continuation
             octet that is promised but not delivered (``9F`` alone, or ``9F 81``).
-        DecodeError: the accumulated number exceeds ``MAX_TAG_NUMBER``.
-        DerViolation: the continuation form encodes a number that had a shorter one,
-            with ``der=True``.
+        DecodeError: the accumulated number exceeds ``MAX_TAG_NUMBER``, or the continuation
+            form is non-minimal (a number below 31, or a zero first group).
+        DerViolation: the same non-minimal form, with ``der=True``.
     """
     if offset >= len(buffer):
         raise TruncatedError("buffer ends before the identifier", offset=offset)
@@ -139,6 +140,7 @@ def decode_tag(buffer: bytes, offset: int = 0, *, der: bool = False) -> tuple[Ta
         return Tag(int(low), constructed, tag_class), position
 
     number = 0
+    first_group_zero = False
     while True:
         if position >= len(buffer):
             raise TruncatedError(
@@ -146,6 +148,8 @@ def decode_tag(buffer: bytes, offset: int = 0, *, der: bool = False) -> tuple[Ta
                 offset=position,
             )
         octet = buffer[position]
+        if position == offset + 1 and not octet & 0x7F:
+            first_group_zero = True  # X.690 8.1.2.4.2 c)
         position += 1
         number = (number << 7) | int(octet & 0x7F)
         if number > MAX_TAG_NUMBER:
@@ -156,10 +160,17 @@ def decode_tag(buffer: bytes, offset: int = 0, *, der: bool = False) -> tuple[Ta
         if not octet & 0x80:
             break
 
-    if number < 0b0001_1111 and der:
-        raise DerViolation(
-            f"tag number {number} is spelled with continuation octets it does not need",
-            rule="tag-number-not-minimal",
+    if number < 0b0001_1111 or first_group_zero:
+        # A rule of BER itself, not only of DER: X.690 (02/2021) 8.1.2.2 gives a number from 0 to 30 a
+        # single identifier octet, and 8.1.2.4.2 c) forbids a zero first group for any number.
+        if der:
+            raise DerViolation(
+                f"tag number {number} is spelled with continuation octets it does not need",
+                rule="tag-number-not-minimal",
+                offset=offset,
+            )
+        raise DecodeError(
+            f"tag number {number} is spelled with continuation octets X.690 8.1.2 forbids",
             offset=offset,
         )
     return Tag(number, constructed, tag_class), position
