@@ -302,3 +302,32 @@ def test_encoders_refuse_instants_their_type_cannot_spell() -> None:
     assert encode_generalized_time(datetime.datetime(9999, 12, 31, 23, 59, 59, tzinfo=UTC)) == (
         b"99991231235959Z"
     )
+
+
+def test_der_path_accepts_a_canonical_fraction_and_refuses_trailing_zeros() -> None:
+    """X.690 (02/2021) 11.7.3-11.7.4 allow fractional seconds in DER GeneralizedTime (row
+    ``dk.der-time-fraction``); only RFC 5280 4.1.2.5.2 forbids them, and only in certificates.
+
+    "26.5200" is written "26.52", and a zero fraction drops the point (11.7.3); the point is "."
+    (11.7.4). The certificate profile check `check_generalized_time` still refuses any fraction.
+    """
+    general_time = 0x18
+    for good in (b"19920722132100.3Z", b"20261114120000.52Z", b"20261114120000.000001Z"):
+        raw = bytes([general_time, len(good)]) + good
+        node, _ = decode(raw, der=True)
+        assert node.payload == good
+        with pytest.raises(DerViolation):
+            check_generalized_time(good)  # the certificate profile is unchanged
+    for bad, rule in (
+        (b"20261114120000.520Z", "time-fraction-trailing-zero"),
+        (b"20261114120000.0Z", "time-fraction-trailing-zero"),
+        (b"20261114120000.Z", "time-fraction-empty"),
+        (b"20261114120000,5Z", "time-fraction-point"),
+        (b"20261114120000.5", "time-not-zulu"),
+        (b"202611141200.5Z", "time-not-canonical"),
+    ):
+        raw = bytes([general_time, len(bad)]) + bad
+        assert decode(raw)[0].payload == bad  # BER keeps the octets
+        with pytest.raises(DerViolation) as raised:
+            decode(raw, der=True)
+        assert raised.value.rule == rule, bad

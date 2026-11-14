@@ -31,6 +31,7 @@ __all__ = [
     "NO_EXPIRATION",
     "UTC_TIME_CEILING_YEAR",
     "UTC_TIME_FLOOR_YEAR",
+    "check_der_generalized_time",
     "check_generalized_time",
     "check_utc_time",
     "encode_generalized_time",
@@ -61,6 +62,55 @@ def check_utc_time(content: bytes, *, offset: int | None = None) -> datetime.dat
 def check_generalized_time(content: bytes, *, offset: int | None = None) -> datetime.datetime:
     """Parse a DER-canonical GeneralizedTime: century mandatory, seconds mandatory, no fraction."""
     return _parse(content, four_digit_year=True, label="GeneralizedTime", offset=offset)
+
+
+def check_der_generalized_time(content: bytes, *, offset: int | None = None) -> datetime.datetime:
+    """Parse a DER GeneralizedTime as X.690 (02/2021) 11.7 defines it, fractional seconds included.
+
+    11.7.1 "Z", 11.7.2 seconds present, 11.7.3 a fraction with no trailing zeros (and no point at all
+    when it is zero), 11.7.4 the point is ".". This is the generic DER rule, used on the ``der=True``
+    decode path; RFC 5280 4.1.2.5.2 forbids the fraction only inside certificates and CRLs, which is
+    `check_generalized_time`. The returned value carries at most microseconds; further digits are
+    valid DER and are truncated in the value, never in the octets.
+    """
+    if b"," in content:
+        raise DerViolation(
+            "GeneralizedTime uses a comma; DER requires the point option (X.690 11.7.4)",
+            rule="time-fraction-point",
+            offset=offset,
+        )
+    if b"." not in content:
+        return check_generalized_time(content, offset=offset)
+    head, _, tail = content.partition(b".")
+    if len(head) != _GENERALIZED_OCTETS - 1:
+        raise DerViolation(
+            "GeneralizedTime with a fraction must carry YYYYMMDDHHMMSS before the point",
+            rule="time-not-canonical",
+            offset=offset,
+        )
+    if not tail.endswith(bytes([_ZULU])):
+        raise DerViolation(
+            "GeneralizedTime must end with the Zulu designator", rule="time-not-zulu", offset=offset
+        )
+    digits = tail[:-1]
+    if not digits:
+        raise DerViolation(
+            "GeneralizedTime has a point with no fraction after it (X.690 11.7.3)",
+            rule="time-fraction-empty",
+            offset=offset,
+        )
+    if any(b < _ZERO or b > _NINE for b in digits):
+        raise DerViolation(
+            "GeneralizedTime fraction has a non-digit octet", rule="time-not-numeric", offset=offset
+        )
+    if digits[-1] == _ZERO:
+        raise DerViolation(
+            "GeneralizedTime fraction ends in a zero, which DER omits (X.690 11.7.3)",
+            rule="time-fraction-trailing-zero",
+            offset=offset,
+        )
+    whole = check_generalized_time(head + bytes([_ZULU]), offset=offset)
+    return whole.replace(microsecond=int((digits + b"000000")[:6]))
 
 
 def _parse(

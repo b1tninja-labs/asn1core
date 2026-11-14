@@ -34,7 +34,7 @@ from .errors import (
 from .length import INDEFINITE, check_length_canonical, decode_length, encode_length
 from .oid import check_oid
 from .tag import Tag, decode_tag, encode_tag
-from .time import check_generalized_time, check_utc_time
+from .time import check_der_generalized_time, check_utc_time
 
 __all__ = [
     "DEPTH_CEILING",
@@ -555,8 +555,10 @@ def _der_value_check(
         # decide what year they mean.
         check_utc_time(payload, offset=offset)
     elif tag.number == 24:
-        # general-time-canonical: century present, seconds present, no fractional part.
-        check_generalized_time(payload, offset=offset)
+        # general-time-canonical: century present, seconds present, and a fraction only in the form
+        # X.690 11.7.3-11.7.4 allows (row dk.der-time-fraction). RFC 5280's no-fraction rule belongs to
+        # the certificate and CRL readers, not to DER.
+        check_der_generalized_time(payload, offset=offset)
     elif tag.number == 17:
         check_set_of(node)
     elif tag.number == 19:
