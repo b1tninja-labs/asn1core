@@ -34,7 +34,7 @@ own comment forbids; the empty-SEQUENCE rule of section 5.2.5 binds CRL issuers 
 A.2, prose in RFC 3280 4.2.1.4) and subjectDirectoryAttributes (4.2.1.8) are decoded; the latter's
 attribute values stay TLVs, since each is ``ANY DEFINED BY`` its type.
 
-What is not here: the x400Address and ediPartyName GeneralName alternatives (kept as raw bytes), the SCT list and other extensions outside RFC 5280 (ctspy, shaken and the RFC 3779
+What is not here: the SCT list and other extensions outside RFC 5280 (ctspy, shaken and the RFC 3779
 resources in `resources.py` decode their own), and the legacy Netscape types.
 """
 
@@ -44,10 +44,10 @@ import datetime
 from dataclasses import dataclass
 
 from .cert import Extension
-from .der import check_bit_string
+from .der import PRINTABLE_ALPHABET, check_bit_string
 from .errors import CertificateError
 from .length import encode_length
-from .name import Name, parse_name
+from .name import Name, _attribute, parse_name
 from .node import Node, decode
 from .oid import decode_oid, parse_oid_string
 from .tag import Tag, TagClass
@@ -60,10 +60,16 @@ __all__ = [
     "AccessDescription",
     "AuthorityKeyIdentifier",
     "BasicConstraints",
+    "BuiltInStandardAttributes",
     "CertificatePolicies",
+    "ChoiceString",
     "DirectoryAttribute",
     "DisplayText",
     "DistributionPoint",
+    "DomainDefinedAttribute",
+    "E163Address",
+    "EdiPartyName",
+    "ExtensionAttribute",
     "ExtensionError",
     "GeneralName",
     "GeneralSubtree",
@@ -71,14 +77,19 @@ __all__ = [
     "KeyUsage",
     "NameConstraints",
     "NoticeReference",
+    "OrAddress",
+    "PdsParameter",
+    "PersonalName",
     "PolicyConstraints",
     "PolicyInformation",
     "PolicyMapping",
+    "PresentationAddress",
     "PrivateKeyUsagePeriod",
     "ServiceProviderCode",
     "TelephoneNumber",
     "TelephoneNumberRange",
     "TnEntry",
+    "UnformattedPostalAddress",
     "UserNotice",
     "decode_extension",
     "distribution_point_names",
@@ -92,6 +103,7 @@ __all__ = [
     "parse_crl_number",
     "parse_ct_poison",
     "parse_delta_crl_indicator",
+    "parse_edi_party_name",
     "parse_extended_key_usage",
     "parse_freshest_crl",
     "parse_general_names",
@@ -99,6 +111,7 @@ __all__ = [
     "parse_issuing_distribution_point",
     "parse_key_usage",
     "parse_name_constraints",
+    "parse_or_address",
     "parse_policy_constraints",
     "parse_policy_mappings",
     "parse_policy_qualifier",
@@ -363,7 +376,7 @@ class GeneralName:
     * iPAddress: ``bytes`` as sent (4 or 16 octets, 8 or 32 in a name constraint);
     * registeredID: OID tuple; directoryName: `Name`;
     * otherName: ``(type_id, value_der)``, the value being the explicit ``[0]`` content's TLV;
-    * x400Address, ediPartyName: the stored element's ``raw`` bytes, not interpreted.
+    * x400Address: `OrAddress`; ediPartyName: `EdiPartyName` (each keeps the element's ``raw``).
     """
 
     kind: str
@@ -451,11 +464,601 @@ def _general_name(node: Node, *, constraint: bool = False) -> GeneralName:
         if slot.tag != _ctx(0, True) or len(slot.children) != 1:
             raise ExtensionError("otherName value is [0] EXPLICIT holding one element")
         value = (decode_oid(type_id.payload), slot.children[0].raw)
-    else:  # 3 and 5: constructed, kept as they came
-        if not tag.constructed:
-            raise ExtensionError(f"{kind} is a constructed type")
-        value = node.raw
+    elif n == 3:
+        value = parse_or_address(node)
+    else:  # 5
+        value = parse_edi_party_name(node)
     return GeneralName(kind=kind, value=value, raw=node.raw)
+
+
+# ---- x400Address and ediPartyName (RFC 5280 4.2.1.6, Appendix A.1 and A.2) -----------------
+
+# Upper bounds, RFC 5280 Appendix A.1 ("specifications of Upper Bounds MUST be regarded as
+# mandatory"). Sizes of the teletex strings are measured in characters, as the same note says.
+UB_COUNTRY_NAME_ALPHA = 2
+UB_COUNTRY_NAME_NUMERIC = 3
+UB_DOMAIN_NAME = 16
+UB_X121_ADDRESS = 16
+UB_TERMINAL_ID = 24
+UB_ORGANIZATION_NAME = 64
+UB_NUMERIC_USER_ID = 32
+UB_SURNAME = 40
+UB_GIVEN_NAME = 16
+UB_INITIALS = 5
+UB_GENERATION_QUALIFIER = 3
+UB_ORGANIZATIONAL_UNITS = 4
+UB_ORGANIZATIONAL_UNIT_NAME = 32
+UB_DOMAIN_DEFINED_ATTRIBUTES = 4
+UB_DDA_TYPE = 8
+UB_DDA_VALUE = 128
+UB_EXTENSION_ATTRIBUTES = 256
+UB_COMMON_NAME = 64
+UB_PDS_NAME = 16
+UB_POSTAL_CODE = 16
+UB_PDS_PARAMETER = 30
+UB_PDS_PHYSICAL_ADDRESS_LINES = 6
+UB_UNFORMATTED_ADDRESS = 180
+UB_E163_4_NUMBER = 15
+UB_E163_4_SUB_ADDRESS = 40
+UB_INTEGER_OPTIONS = 256
+
+_NUMERIC_ALPHABET = frozenset("0123456789 ")
+_U_NUMERIC = Tag(18, False, TagClass.universal)
+_U_PRINTABLE = Tag(19, False, TagClass.universal)
+_U_TELETEX = Tag(20, False, TagClass.universal)
+_DIRECTORY_STRING_TAGS = frozenset({12, 19, 20, 28, 30})
+
+
+@dataclass(frozen=True, slots=True)
+class ChoiceString:
+    """A string and the alternative of a CHOICE that carried it.
+
+    ``kind`` is ``"numeric"`` or ``"printable"`` for the X.400 CHOICEs of NumericString and
+    PrintableString (CountryName, AdministrationDomainName, PrivateDomainName, PostalCode,
+    PhysicalDeliveryCountryName), where the alternative is part of the value: "123" as a numeric
+    and as a printable domain name are different names. For a DirectoryString it is the codec
+    name `asn1core.name` uses (``utf8String``, ``printableString``, ``teletexString``,
+    ``bmpString``, ``universalString``).
+    """
+
+    kind: str
+    value: str
+
+
+@dataclass(frozen=True, slots=True)
+class PersonalName:
+    """``PersonalName ::= SET { surname [0], given-name [1], initials [2], generation-qualifier
+    [3] }`` (all IMPLICIT PrintableString), or ``TeletexPersonalName`` (``teletex=True``, the
+    same shape over TeletexString, extension attribute 4)."""
+
+    surname: str
+    given_name: str | None = None
+    initials: str | None = None
+    generation_qualifier: str | None = None
+    teletex: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class DomainDefinedAttribute:
+    """``BuiltInDomainDefinedAttribute`` (PrintableString) or ``TeletexDomainDefinedAttribute``
+    (``teletex=True``): a ``type`` and a ``value``."""
+
+    type: str
+    value: str
+    teletex: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class BuiltInStandardAttributes:
+    """``BuiltInStandardAttributes`` (Appendix A.1); every component is OPTIONAL."""
+
+    country_name: ChoiceString | None = None
+    administration_domain_name: ChoiceString | None = None
+    network_address: str | None = None
+    terminal_identifier: str | None = None
+    private_domain_name: ChoiceString | None = None
+    organization_name: str | None = None
+    numeric_user_identifier: str | None = None
+    personal_name: PersonalName | None = None
+    organizational_unit_names: tuple[str, ...] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PdsParameter:
+    """``PDSParameter ::= SET { printable-string PrintableString OPTIONAL, teletex-string
+    TeletexString OPTIONAL }``, both sized 1..ub-pds-parameter-length."""
+
+    printable: str | None = None
+    teletex: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class UnformattedPostalAddress:
+    """``UnformattedPostalAddress`` (extension attribute 16)."""
+
+    printable_lines: tuple[str, ...] | None = None
+    teletex: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class E163Address:
+    """``e163-4-address SEQUENCE { number [0], sub-address [1] OPTIONAL }`` of NumericStrings."""
+
+    number: str
+    sub_address: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PresentationAddress:
+    """``PresentationAddress`` (the psap-address of ExtendedNetworkAddress): selectors are the
+    octets of the ``[n] EXPLICIT OCTET STRING``, ``n_addresses`` the members of the SET OF."""
+
+    p_selector: bytes | None
+    s_selector: bytes | None
+    t_selector: bytes | None
+    n_addresses: tuple[bytes, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ExtensionAttribute:
+    """``ExtensionAttribute ::= SEQUENCE { extension-attribute-type [0] IMPLICIT INTEGER
+    (0..ub-extension-attributes), extension-attribute-value [1] ANY DEFINED BY type }``.
+
+    ``value`` is decoded for the attribute types RFC 5280 Appendix A.1 defines: 1, 2, 3, 7
+    (``str``), 4 (`PersonalName`), 5 (``tuple[str, ...]``), 6 (``tuple[DomainDefinedAttribute,
+    ...]``), 8 and 9 (`ChoiceString`), 10 to 15 and 17 to 21 (`PdsParameter`), 16
+    (`UnformattedPostalAddress`), 22 (`E163Address` or `PresentationAddress`) and 23 (``int``).
+    For any other number the RFC defines no syntax and ``value`` is the TLV held by ``[1]``.
+    ``raw`` is the whole element.
+    """
+
+    type: int
+    value: object
+    raw: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class OrAddress:
+    """``ORAddress`` (Appendix A.1). ``raw`` is the element's own octets: as a GeneralName it is the
+    ``[3]`` TLV, exactly what ``GeneralName.value`` was before this type existed."""
+
+    built_in_standard_attributes: BuiltInStandardAttributes
+    built_in_domain_defined_attributes: tuple[DomainDefinedAttribute, ...] | None
+    extension_attributes: tuple[ExtensionAttribute, ...] | None
+    raw: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class EdiPartyName:
+    """``EDIPartyName ::= SEQUENCE { nameAssigner [0] DirectoryString OPTIONAL, partyName [1]
+    DirectoryString }``. DirectoryString is a CHOICE, so both tags are explicit (X.680 31.2.9)."""
+
+    name_assigner: ChoiceString | None
+    party_name: ChoiceString
+    raw: bytes
+
+
+def _size(text: str, what: str, low: int, high: int) -> str:
+    if not low <= len(text) <= high:
+        raise ExtensionError(
+            f"{what} is SIZE ({low}..{high}), found {len(text)} character(s)", rule="ub-size"
+        )
+    return text
+
+
+def _string_node(node: Node, tag: Tag, what: str, low: int, high: int) -> str:
+    """A primitive string node of exactly ``tag``, its alphabet and size checked."""
+    if node.tag != tag or node.payload is None:
+        raise ExtensionError(f"{what} is a primitive {tag!r}, found {node.tag!r}")
+    if tag.number == 20:
+        try:
+            _, text = _attribute(node)
+        except CertificateError as exc:
+            raise ExtensionError(f"{what}: {exc}") from exc
+        return _size(text, what, low, high)
+    try:
+        text = node.payload.decode("ascii")
+    except UnicodeDecodeError as exc:
+        raise ExtensionError(f"{what} holds octets outside ASCII") from exc
+    alphabet = _NUMERIC_ALPHABET if tag.number == 18 else PRINTABLE_ALPHABET
+    bad = sorted({c for c in text if c not in alphabet})
+    if bad:
+        raise ExtensionError(
+            f"{what} holds characters outside its alphabet: {''.join(bad)!r}", rule="alphabet"
+        )
+    return _size(text, what, low, high)
+
+
+def _retag(node: Node, tag: Tag) -> Node:
+    """View an implicitly tagged primitive as the universal string it stands for."""
+    return Node(tag=tag, raw=node.raw, payload=node.payload)
+
+
+def _numeric_or_printable(
+    node: Node, what: str, numeric: tuple[int, int], printable: tuple[int, int]
+) -> ChoiceString:
+    if node.tag == _U_NUMERIC:
+        return ChoiceString("numeric", _string_node(node, _U_NUMERIC, what, *numeric))
+    if node.tag == _U_PRINTABLE:
+        return ChoiceString("printable", _string_node(node, _U_PRINTABLE, what, *printable))
+    raise ExtensionError(f"{what} is a NumericString or PrintableString, found {node.tag!r}")
+
+
+def _tagged_choice(
+    node: Node, tag: Tag, what: str, numeric: tuple[int, int], printable: tuple[int, int]
+) -> ChoiceString:
+    """``[tag] CHOICE { numeric, printable }``: tagging a CHOICE is explicit in either module."""
+    if node.tag != tag or len(node.children) != 1:
+        raise ExtensionError(f"{what} is {tag!r} wrapping one string, found {node.tag!r}")
+    return _numeric_or_printable(node.children[0], what, numeric, printable)
+
+
+def _directory_string(node: Node, what: str) -> ChoiceString:
+    if node.tag.tag_class != TagClass.universal or node.tag.number not in _DIRECTORY_STRING_TAGS:
+        raise ExtensionError(f"{what} is a DirectoryString, found {node.tag!r}")
+    try:
+        kind, text = _attribute(node)
+    except CertificateError as exc:
+        raise ExtensionError(f"{what}: {exc}") from exc
+    if not text:
+        raise ExtensionError(f"{what} is a DirectoryString, SIZE (1..MAX)", rule="ub-size")
+    return ChoiceString(kind, text)
+
+
+def _personal_name(node: Node, *, teletex: bool) -> PersonalName:
+    what = "TeletexPersonalName" if teletex else "PersonalName"
+    if node.tag.tag_class == TagClass.universal and node.tag != _SET:
+        raise ExtensionError(f"{what} is a SET, found {node.tag!r}")
+    if not node.tag.constructed:
+        raise ExtensionError(f"{what} is a constructed SET")
+    bounds = (UB_SURNAME, UB_GIVEN_NAME, UB_INITIALS, UB_GENERATION_QUALIFIER)
+    names = ("surname", "given-name", "initials", "generation-qualifier")
+    inner = _U_TELETEX if teletex else _U_PRINTABLE
+    found: dict[int, str] = {}
+    previous = -1
+    for child in node.children:
+        number = child.tag.number
+        if child.tag.tag_class != TagClass.context or number > 3:
+            raise ExtensionError(f"{what} has no component with tag {child.tag!r}")
+        if number <= previous:
+            raise ExtensionError(
+                f"{what} components are in ascending tag order, each at most once (X.690 10.3)",
+                rule="set-order",
+            )
+        previous = number
+        if child.tag != _ctx(number, False):
+            raise ExtensionError(f"{what} {names[number]} is an implicitly tagged string")
+        found[number] = _string_node(
+            _retag(child, inner), inner, f"{what} {names[number]}", 1, bounds[number]
+        )
+    if 0 not in found:
+        raise ExtensionError(f"{what} requires a surname")
+    return PersonalName(found[0], found.get(1), found.get(2), found.get(3), teletex)
+
+
+def _string_sequence(
+    node: Node, tag: Tag, what: str, count: int, low: int, high: int
+) -> tuple[str, ...]:
+    if not node.tag.constructed or not 1 <= len(node.children) <= count:
+        raise ExtensionError(f"{what} is SEQUENCE SIZE (1..{count}) OF string", rule="ub-size")
+    return tuple(_string_node(child, tag, what, low, high) for child in node.children)
+
+
+def _domain_defined(node: Node, *, teletex: bool) -> tuple[DomainDefinedAttribute, ...]:
+    what = "TeletexDomainDefinedAttributes" if teletex else "BuiltInDomainDefinedAttributes"
+    tag = _U_TELETEX if teletex else _U_PRINTABLE
+    items = _sequence(node, what)
+    if not 1 <= len(items) <= UB_DOMAIN_DEFINED_ATTRIBUTES:
+        raise ExtensionError(
+            f"{what} is SIZE (1..{UB_DOMAIN_DEFINED_ATTRIBUTES}), found {len(items)}",
+            rule="ub-size",
+        )
+    out: list[DomainDefinedAttribute] = []
+    for item in items:
+        pair = _sequence(item, "a domain-defined attribute")
+        if len(pair) != 2:
+            raise ExtensionError("a domain-defined attribute is SEQUENCE { type, value }")
+        out.append(
+            DomainDefinedAttribute(
+                _string_node(pair[0], tag, f"{what} type", 1, UB_DDA_TYPE),
+                _string_node(pair[1], tag, f"{what} value", 1, UB_DDA_VALUE),
+                teletex,
+            )
+        )
+    return tuple(out)
+
+
+def _app(number: int) -> Tag:
+    return Tag(number, True, TagClass.application)
+
+
+def _built_in_standard_attributes(node: Node) -> BuiltInStandardAttributes:
+    kids = list(_sequence(node, "BuiltInStandardAttributes"))
+
+    def take(tag: Tag) -> Node | None:
+        if kids and kids[0].tag == tag:
+            return kids.pop(0)
+        return None
+
+    def implicit_string(number: int, universal: Tag, what: str, low: int, high: int) -> str | None:
+        child = take(_ctx(number, False))
+        if child is None:
+            return None
+        return _string_node(_retag(child, universal), universal, what, low, high)
+
+    values: dict[str, object] = {}
+    country = take(_app(1))
+    if country is not None:
+        values["country_name"] = _tagged_choice(
+            country,
+            _app(1),
+            "CountryName",
+            (UB_COUNTRY_NAME_NUMERIC, UB_COUNTRY_NAME_NUMERIC),
+            (UB_COUNTRY_NAME_ALPHA, UB_COUNTRY_NAME_ALPHA),
+        )
+    admin = take(_app(2))
+    if admin is not None:
+        values["administration_domain_name"] = _tagged_choice(
+            admin, _app(2), "AdministrationDomainName", (0, UB_DOMAIN_NAME), (0, UB_DOMAIN_NAME)
+        )
+    values["network_address"] = implicit_string(0, _U_NUMERIC, "NetworkAddress", 1, UB_X121_ADDRESS)
+    values["terminal_identifier"] = implicit_string(
+        1, _U_PRINTABLE, "TerminalIdentifier", 1, UB_TERMINAL_ID
+    )
+    private = take(_ctx(2, True))
+    if private is not None:
+        values["private_domain_name"] = _tagged_choice(
+            private, _ctx(2, True), "PrivateDomainName", (1, UB_DOMAIN_NAME), (1, UB_DOMAIN_NAME)
+        )
+    values["organization_name"] = implicit_string(
+        3, _U_PRINTABLE, "OrganizationName", 1, UB_ORGANIZATION_NAME
+    )
+    values["numeric_user_identifier"] = implicit_string(
+        4, _U_NUMERIC, "NumericUserIdentifier", 1, UB_NUMERIC_USER_ID
+    )
+    personal = take(_ctx(5, True))
+    if personal is not None:
+        values["personal_name"] = _personal_name(personal, teletex=False)
+    units = take(_ctx(6, True))
+    if units is not None:
+        values["organizational_unit_names"] = _string_sequence(
+            units,
+            _U_PRINTABLE,
+            "OrganizationalUnitName",
+            UB_ORGANIZATIONAL_UNITS,
+            1,
+            UB_ORGANIZATIONAL_UNIT_NAME,
+        )
+    if kids:
+        raise ExtensionError(
+            f"BuiltInStandardAttributes has no component {kids[0].tag!r} here "
+            "(components are in module order, each at most once)"
+        )
+    return BuiltInStandardAttributes(**values)  # type: ignore[arg-type]
+
+
+def _pds_parameter(node: Node, what: str) -> PdsParameter:
+    if node.tag != _SET:
+        raise ExtensionError(f"{what} is a SET, found {node.tag!r}")
+    kids = list(node.children)
+    printable = teletex = None
+    if kids and kids[0].tag == _U_PRINTABLE:
+        printable = _string_node(kids.pop(0), _U_PRINTABLE, what, 1, UB_PDS_PARAMETER)
+    if kids and kids[0].tag == _U_TELETEX:
+        teletex = _string_node(kids.pop(0), _U_TELETEX, what, 1, UB_PDS_PARAMETER)
+    if kids:
+        raise ExtensionError(f"{what} holds printable-string then teletex-string, once each")
+    return PdsParameter(printable, teletex)
+
+
+def _unformatted_postal_address(node: Node) -> UnformattedPostalAddress:
+    what = "UnformattedPostalAddress"
+    if node.tag != _SET:
+        raise ExtensionError(f"{what} is a SET, found {node.tag!r}")
+    kids = list(node.children)
+    lines = teletex = None
+    if kids and kids[0].tag == _SEQUENCE:
+        lines = _string_sequence(
+            kids.pop(0), _U_PRINTABLE, what, UB_PDS_PHYSICAL_ADDRESS_LINES, 1, UB_PDS_PARAMETER
+        )
+    if kids and kids[0].tag == _U_TELETEX:
+        teletex = _string_node(kids.pop(0), _U_TELETEX, what, 1, UB_UNFORMATTED_ADDRESS)
+    if kids:
+        raise ExtensionError(f"{what} holds printable-address then teletex-string, once each")
+    return UnformattedPostalAddress(lines, teletex)
+
+
+def _octets(node: Node, what: str) -> bytes:
+    if node.tag != _OCTET_STRING or node.payload is None:
+        raise ExtensionError(f"{what} is an OCTET STRING, found {node.tag!r}")
+    return node.payload
+
+
+def _e163(node: Node) -> E163Address:
+    kids = list(node.children)
+    if not kids or kids[0].tag != _ctx(0, False):
+        raise ExtensionError("e163-4-address starts with its [0] number")
+    number = _string_node(
+        _retag(kids[0], _U_NUMERIC), _U_NUMERIC, "e163-4 number", 1, UB_E163_4_NUMBER
+    )
+    sub = None
+    if len(kids) == 2 and kids[1].tag == _ctx(1, False):
+        sub = _string_node(
+            _retag(kids[1], _U_NUMERIC),
+            _U_NUMERIC,
+            "e163-4 sub-address",
+            1,
+            UB_E163_4_SUB_ADDRESS,
+        )
+    elif len(kids) > 1:
+        raise ExtensionError("e163-4-address is { number [0], sub-address [1] OPTIONAL }")
+    return E163Address(number, sub)
+
+
+def _presentation_address(node: Node) -> PresentationAddress:
+    kids = list(node.children)
+    selectors: list[bytes | None] = []
+    for number in (0, 1, 2):
+        if kids and kids[0].tag == _ctx(number, True):
+            wrapper = kids.pop(0)
+            if len(wrapper.children) != 1:
+                raise ExtensionError("a selector is [n] EXPLICIT OCTET STRING")
+            selectors.append(_octets(wrapper.children[0], "a selector"))
+        else:
+            selectors.append(None)
+    if len(kids) != 1 or kids[0].tag != _ctx(3, True):
+        raise ExtensionError("PresentationAddress ends with nAddresses [3]")
+    wrapper = kids[0]
+    if len(wrapper.children) != 1 or wrapper.children[0].tag != _SET:
+        raise ExtensionError("nAddresses is [3] EXPLICIT SET OF OCTET STRING")
+    members = wrapper.children[0].children
+    if not members:
+        raise ExtensionError("nAddresses is SIZE (1..MAX)")
+    encoded = [m.raw for m in members]
+    if encoded != sorted(encoded):
+        raise ExtensionError("a SET OF is in ascending order of encoding", rule="set-order")
+    return PresentationAddress(
+        selectors[0], selectors[1], selectors[2], tuple(_octets(m, "an nAddress") for m in members)
+    )
+
+
+def _extended_network_address(node: Node) -> E163Address | PresentationAddress:
+    if node.tag == _SEQUENCE:
+        return _e163(node)
+    if node.tag == _ctx(0, True):
+        return _presentation_address(node)
+    raise ExtensionError(f"ExtendedNetworkAddress is a SEQUENCE or [0], found {node.tag!r}")
+
+
+_PDS_PARAMETER_TYPES = frozenset({10, 11, 12, 13, 14, 15, 17, 18, 19, 20, 21})
+
+
+def _extension_value(number: int, node: Node) -> object:
+    if number == 1:
+        return _string_node(node, _U_PRINTABLE, "CommonName", 1, UB_COMMON_NAME)
+    if number == 2:
+        return _string_node(node, _U_TELETEX, "TeletexCommonName", 1, UB_COMMON_NAME)
+    if number == 3:
+        return _string_node(node, _U_TELETEX, "TeletexOrganizationName", 1, UB_ORGANIZATION_NAME)
+    if number == 4:
+        return _personal_name(node, teletex=True)
+    if number == 5:
+        return _string_sequence(
+            node,
+            _U_TELETEX,
+            "TeletexOrganizationalUnitName",
+            UB_ORGANIZATIONAL_UNITS,
+            1,
+            UB_ORGANIZATIONAL_UNIT_NAME,
+        )
+    if number == 6:
+        return _domain_defined(node, teletex=True)
+    if number == 7:
+        return _string_node(node, _U_PRINTABLE, "PDSName", 1, UB_PDS_NAME)
+    if number == 8:
+        return _numeric_or_printable(
+            node,
+            "PhysicalDeliveryCountryName",
+            (UB_COUNTRY_NAME_NUMERIC, UB_COUNTRY_NAME_NUMERIC),
+            (UB_COUNTRY_NAME_ALPHA, UB_COUNTRY_NAME_ALPHA),
+        )
+    if number == 9:
+        return _numeric_or_printable(node, "PostalCode", (1, UB_POSTAL_CODE), (1, UB_POSTAL_CODE))
+    if number in _PDS_PARAMETER_TYPES:
+        return _pds_parameter(node, "PDSParameter")
+    if number == 16:
+        return _unformatted_postal_address(node)
+    if number == 22:
+        return _extended_network_address(node)
+    if number == 23:
+        if node.tag != _INTEGER or node.payload is None:
+            raise ExtensionError("TerminalType is an INTEGER")
+        value = _non_negative(node, "TerminalType")
+        if value > UB_INTEGER_OPTIONS:
+            raise ExtensionError(
+                f"TerminalType is (0..{UB_INTEGER_OPTIONS}), found {value}", rule="ub-size"
+            )
+        return value
+    return node.raw
+
+
+def _extension_attribute(node: Node) -> ExtensionAttribute:
+    parts = _sequence(node, "ExtensionAttribute")
+    if len(parts) != 2:
+        raise ExtensionError("ExtensionAttribute is SEQUENCE { type [0], value [1] }")
+    kind, wrapper = parts
+    if kind.tag != _ctx(0, False):
+        raise ExtensionError(f"extension-attribute-type is [0] IMPLICIT INTEGER, not {kind.tag!r}")
+    number = _implicit_integer(kind, "extension-attribute-type")
+    if number > UB_EXTENSION_ATTRIBUTES:
+        raise ExtensionError(
+            f"extension-attribute-type is (0..{UB_EXTENSION_ATTRIBUTES}), found {number}",
+            rule="ub-size",
+        )
+    if wrapper.tag != _ctx(1, True) or len(wrapper.children) != 1:
+        raise ExtensionError("extension-attribute-value is [1] EXPLICIT holding one element")
+    return ExtensionAttribute(number, _extension_value(number, wrapper.children[0]), node.raw)
+
+
+def parse_or_address(node: Node) -> OrAddress:
+    """Read an ``ORAddress`` (RFC 5280 Appendix A.1) from the node of a SEQUENCE.
+
+    In a GeneralName the ``[3]`` tag replaces SEQUENCE's (Appendix A.2 is IMPLICIT and ORAddress is
+    not a CHOICE), so the node's own tag is not checked here: any constructed node whose children
+    are the three components is read. Every ub-* bound and alphabet of Appendix A.1 is enforced.
+
+    Raises:
+        ExtensionError: the structure is not an ORAddress, or a bound or alphabet is violated.
+    """
+    if not node.tag.constructed:
+        raise ExtensionError("an ORAddress is constructed")
+    kids = list(node.children)
+    if not kids:
+        raise ExtensionError("ORAddress requires built-in-standard-attributes")
+    standard = _built_in_standard_attributes(kids.pop(0))
+    domain_defined = extension = None
+    if kids and kids[0].tag == _SEQUENCE:
+        domain_defined = _domain_defined(kids.pop(0), teletex=False)
+    if kids and kids[0].tag == _SET:
+        ext = kids.pop(0)
+        if not 1 <= len(ext.children) <= UB_EXTENSION_ATTRIBUTES:
+            raise ExtensionError(
+                f"ExtensionAttributes is SIZE (1..{UB_EXTENSION_ATTRIBUTES}), "
+                f"found {len(ext.children)}",
+                rule="ub-size",
+            )
+        encoded = [child.raw for child in ext.children]
+        if encoded != sorted(encoded):
+            raise ExtensionError(
+                "ExtensionAttributes is a SET OF, in ascending order of encoding (X.690 11.6)",
+                rule="set-order",
+            )
+        extension = tuple(_extension_attribute(child) for child in ext.children)
+    if kids:
+        raise ExtensionError(f"ORAddress has no component {kids[0].tag!r} here")
+    return OrAddress(standard, domain_defined, extension, node.raw)
+
+
+def parse_edi_party_name(node: Node) -> EdiPartyName:
+    """Read an ``EDIPartyName`` (RFC 5280 4.2.1.6 and A.2) from the node of a SEQUENCE.
+
+    As with `parse_or_address`, the node's own tag is not checked: in a GeneralName it is ``[5]``.
+    """
+    if not node.tag.constructed:
+        raise ExtensionError("an EDIPartyName is constructed")
+    kids = list(node.children)
+    assigner = None
+    if kids and kids[0].tag == _ctx(0, True):
+        wrapper = kids.pop(0)
+        if len(wrapper.children) != 1:
+            raise ExtensionError("nameAssigner is [0] EXPLICIT holding one DirectoryString")
+        assigner = _directory_string(wrapper.children[0], "nameAssigner")
+    if len(kids) != 1 or kids[0].tag != _ctx(1, True):
+        raise ExtensionError("EDIPartyName ends with partyName [1], which is required")
+    wrapper = kids[0]
+    if len(wrapper.children) != 1:
+        raise ExtensionError("partyName is [1] EXPLICIT holding one DirectoryString")
+    return EdiPartyName(assigner, _directory_string(wrapper.children[0], "partyName"), node.raw)
 
 
 # ---- authorityKeyIdentifier ---------------------------------------------------------------
