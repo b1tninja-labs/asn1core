@@ -64,6 +64,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Literal
 
+from ..cert import Extension
 from ..der import validate_der
 from ..errors import Asn1Error, BuildError
 from ..oid import parse_oid_string
@@ -114,6 +115,7 @@ __all__ = [
     "distribution_point",
     "extended_key_usage",
     "extension",
+    "extension_spec_from",
     "freshest_crl",
     "general_subtree",
     "inhibit_any_policy",
@@ -241,6 +243,17 @@ def extension(
             rule="extension-value",
         ) from exc
     return ExtensionSpec(arcs, bytes(value), critical, mandate)
+
+
+def extension_spec_from(parsed: Extension) -> ExtensionSpec:
+    """An `ExtensionSpec` for a parsed `cert.Extension`: its OID, its flag and its value, as read.
+
+    The value is the OCTET STRING's content, the nested DER, so ``spec.encode()`` is the
+    extension's own octets whenever the original was canonical (an encoded ``critical FALSE`` is
+    the one thing DER does not allow, and this drops it). A value that is not one canonical DER
+    element is refused as `extension` refuses it.
+    """
+    return extension(parsed.oid, parsed.value, critical=parsed.critical)
 
 
 def _arcs(oid: str | tuple[int, ...]) -> tuple[int, ...]:

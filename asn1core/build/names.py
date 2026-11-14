@@ -39,12 +39,15 @@ needs to build the out-of-profile name it wants a validator to refuse.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
 from ..der import PRINTABLE_ALPHABET
-from ..errors import BuildError
+from ..errors import Asn1Error, BuildError
+from ..name import Name
+from ..node import decode
 from ..oid import parse_oid_string
 from .primitives import (
     bmp_string,
@@ -52,6 +55,7 @@ from .primitives import (
     numeric_string,
     object_identifier,
     printable_string,
+    raw,
     sequence,
     set_of,
     utf8_string,
@@ -65,6 +69,8 @@ __all__ = [
     "Profile",
     "attribute",
     "name",
+    "name_from_parsed",
+    "name_from_string",
     "rdn",
     "unsigned_issuer",
 ]
@@ -333,3 +339,188 @@ def unsigned_issuer() -> bytes:
     empty string this module will build, because the RFC asks for it by name.
     """
     return sequence(set_of(sequence(object_identifier(ID_RDNA_UNSIGNED), utf8_string(""))))
+
+
+# RFC 4514 section 3. <descr> and <numericoid> are RFC 4512 productions: a keystring is an ALPHA
+# followed by ALPHA, DIGIT or HYPHEN, a number is a DIGIT or a non-zero digit and more digits.
+_DESCR = re.compile(r"[A-Za-z][A-Za-z0-9-]*")
+_NUMERICOID = re.compile(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*))+")
+_HEXSTRING = re.compile(r"(?:[0-9A-Fa-f]{2})+")
+# <special> = <escaped> / SPACE / SHARP / EQUALS, and ESC itself: what may follow a backslash.
+_SPECIAL = frozenset(' "#+,;<=>\\')
+# Not <stringchar> unescaped (SUTF1 omits them), apart from COMMA and PLUS which end the value.
+_NOT_STRINGCHAR = frozenset('"\x00;<>')
+_HEX = frozenset("0123456789abcdefABCDEF")
+
+# The descriptors RFC 4514 section 3 says an implementation MUST recognise that RFC 5280 A.1's table
+# (`ATTRIBUTE_TYPES`) does not list. Types outside A.1 are built with the generic string choice.
+_RFC4514_EXTRA: dict[str, tuple[int, ...]] = {
+    "STREET": (2, 5, 4, 9),
+    "UID": (0, 9, 2342, 19200300, 100, 1, 1),
+}
+_FOLDED: dict[str, str | tuple[int, ...]] = {
+    **{key.upper(): key for key in ATTRIBUTE_TYPES},
+    **_RFC4514_EXTRA,
+}
+
+
+def _attribute_type(token: str) -> str | tuple[int, ...]:
+    if _NUMERICOID.fullmatch(token):
+        return tuple(int(part) for part in token.split("."))
+    if not _DESCR.fullmatch(token):
+        raise BuildError(
+            f"{token!r} is neither a <descr> nor a <numericoid> (RFC 4514 section 3)",
+            rule="dn-attribute-type",
+        )
+    # RFC 4512: descriptors are case-insensitive.
+    found = _FOLDED.get(token.upper())
+    if found is None:
+        raise BuildError(
+            f"{token!r} is not an attribute descriptor this builder knows; write its dotted OID",
+            rule="attribute-type",
+        )
+    return found
+
+
+def _read_string(text: str, start: int) -> tuple[str, int]:
+    """The <string> production from ``start`` to the next unescaped COMMA or PLUS, or the end."""
+    data = bytearray()
+    index = start
+    last_literal_space = False
+    while index < len(text):
+        char = text[index]
+        if char in ",+":
+            break
+        if char == "\\":
+            nxt = text[index + 1 : index + 2]
+            if nxt and nxt in _SPECIAL:
+                data += nxt.encode()
+                index += 2
+            elif len(text) >= index + 3 and text[index + 1] in _HEX and text[index + 2] in _HEX:
+                data.append(int(text[index + 1 : index + 3], 16))
+                index += 3
+            else:
+                raise BuildError(
+                    f"a backslash at offset {index} is followed by neither a special character "
+                    "nor two hex digits (RFC 4514 section 3 <pair>)",
+                    rule="dn-escape",
+                )
+            last_literal_space = False
+            continue
+        if char in _NOT_STRINGCHAR or (char == " " and index == start):
+            raise BuildError(
+                f"{char!r} at offset {index} must be escaped in a string value "
+                "(RFC 4514 section 3: <escaped>, leading SPACE, NULL)",
+                rule="dn-syntax",
+            )
+        try:
+            data += char.encode()
+        except UnicodeEncodeError as exc:
+            raise BuildError(f"offset {index}: not a Unicode scalar value", rule="dn-utf8") from exc
+        last_literal_space = char == " "
+        index += 1
+    if last_literal_space:
+        raise BuildError("a trailing SPACE must be escaped (RFC 4514 section 3)", rule="dn-syntax")
+    try:
+        return data.decode("utf-8"), index
+    except UnicodeDecodeError as exc:
+        raise BuildError(
+            f"the escaped octets are not UTF-8 text (RFC 4514 section 3): {exc}", rule="dn-utf8"
+        ) from exc
+
+
+def name_from_string(
+    text: str,
+    *,
+    profile: Profile = "rfc5280",
+    a_label_check: Callable[[str], None] | None = None,
+) -> bytes:
+    """The DER Name for an RFC 4514 string, such as ``CN=Example,O=Org,C=US``.
+
+    The grammar is RFC 4514 section 3 exactly: no SPACE around a COMMA or PLUS (RFC 2253 allowed
+    it, RFC 4514 does not), the escapes of ``string`` (a backslash with ESC, a special character or
+    a hex pair, the hex pairs of one character forming UTF-8 together), and ``#`` followed by hex
+    pairs for a value given as BER. Anything else raises `BuildError` with a ``dn-*`` rule.
+
+    **Order.** Section 2.1 writes the RDNs "starting with the last element of the sequence", so the
+    first RDN of the string is the last of the Name: ``CN=a,C=US`` is the sequence (C=US, CN=a),
+    which `name` takes in that encoded order. A PLUS-joined group is one multi-valued RDN, ordered
+    by DER whatever order it was written in.
+
+    **Types.** An attribute type is a descriptor (case-insensitive: the keys of `ATTRIBUTE_TYPES`,
+    plus the STREET and UID that section 3 requires) or a dotted OID. A string value goes through
+    `attribute`, so the string type and the ``profile`` checks are the builder's. A ``#`` value is
+    the caller's BER and is kept octet for octet, which is how a type other than the builder's
+    choice is written; it must be one canonical DER element, and carries no profile check.
+    """
+    check_profile(profile)
+    if not isinstance(text, str):
+        raise TypeError(f"an RFC 4514 string is a str, got {type(text).__name__}")
+    if text == "":
+        return sequence()
+    rdns: list[bytes] = []
+    pairs: list[bytes] = []
+    index = 0
+    while True:
+        end = index
+        while end < len(text) and text[end] not in "=,+":
+            end += 1
+        kind = _attribute_type(text[index:end])
+        if end >= len(text) or text[end] != "=":
+            raise BuildError(
+                f"offset {end}: an attribute type is followed by '=' (RFC 4514 section 3)",
+                rule="dn-syntax",
+            )
+        index = end + 1
+        if text[index : index + 1] == "#":
+            stop = index + 1
+            while stop < len(text) and text[stop] not in ",+":
+                stop += 1
+            digits = text[index + 1 : stop]
+            if not _HEXSTRING.fullmatch(digits):
+                raise BuildError(
+                    f"offset {index}: a hexstring is '#' and one or more hex pairs",
+                    rule="dn-hexstring",
+                )
+            try:
+                value = raw(bytes.fromhex(digits))
+                decode(value, der=True)
+            except (BuildError, Asn1Error) as exc:
+                raise BuildError(
+                    f"offset {index}: a hexstring is one canonical DER element: {exc}",
+                    rule="dn-hexstring",
+                ) from exc
+            arcs, _ = _resolve(kind)
+            pairs.append(sequence(object_identifier(arcs), value))
+            index = stop
+        else:
+            value_text, index = _read_string(text, index)
+            pairs.append(attribute(kind, value_text, profile=profile, a_label_check=a_label_check))
+        if index >= len(text):
+            rdns.append(rdn(*pairs))
+            break
+        separator = text[index]
+        index += 1
+        if separator == ",":
+            rdns.append(rdn(*pairs))
+            pairs = []
+    return name(*reversed(rdns), profile=profile)
+
+
+def name_from_parsed(parsed: Name) -> bytes:
+    """The builder's DER for a parsed `Name`, every attribute value kept as it arrived.
+
+    The value TLVs are taken from ``parsed.raw``, not re-encoded from the decoded text, so a
+    PrintableString stays a PrintableString and a TeletexString keeps its original octets; building
+    the same text through `name` would choose the string type again (and an RFC 5280 profile check
+    could refuse what the certificate carries). The RDN order is kept. Only the order inside a
+    multi-valued RDN is decided here: a SET OF is DER-ordered (X.690 11.6), so a Name whose RDNs
+    were not in that order comes back reordered, and one that was is byte-identical to ``parsed.raw``.
+    """
+    try:
+        node, end = decode(parsed.raw)
+    except Asn1Error as exc:
+        raise BuildError(f"the Name's own octets do not parse: {exc}", rule="name-shape") from exc
+    if end != len(parsed.raw) or node.tag.number != 16 or not node.tag.constructed:
+        raise BuildError("a Name is one SEQUENCE OF RDN", rule="name-shape")
+    return sequence(*(rdn(*(ava.raw for ava in rdn_node.children)) for rdn_node in node.children))
