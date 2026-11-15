@@ -112,12 +112,29 @@ class Certificate:
         """
         return tuple(ext for ext in self.extensions if ext.critical and not ext.recognised)
 
+    @property
+    def duplicate_extensions(self) -> tuple[tuple[int, ...], ...]:
+        """OIDs that appear more than once, which RFC 5280 4.2 paragraph 2 forbids.
+
+        Non-empty only for a certificate read with ``lenient_values=True``; strict reading refuses.
+        """
+        return _duplicated(self.extensions)
+
     def extension(self, dotted_oid: str) -> Extension | None:
+        """The one extension with this OID, or None.
+
+        Raises `CertificateError` (rule ``duplicate-extension``) when the OID appears more than
+        once: no copy is more authoritative than another, so none is picked. Read ``extensions``
+        to see them all.
+        """
         target = tuple(int(part) for part in dotted_oid.split("."))
-        for ext in self.extensions:
-            if ext.oid == target:
-                return ext
-        return None
+        matches = [ext for ext in self.extensions if ext.oid == target]
+        if len(matches) > 1:
+            raise CertificateError(
+                f"extension {dotted_oid} appears {len(matches)} times (RFC 5280 4.2)",
+                rule="duplicate-extension",
+            )
+        return matches[0] if matches else None
 
     @property
     def self_issued(self) -> bool:
@@ -212,6 +229,22 @@ def parse_certificate(
     if algorithm_oid is None:
         raise CertificateError("signatureAlgorithm starts with a primitive OID")
 
+    extensions = _read_extensions(rest, finding)
+    repeated = _duplicated(extensions)
+    if repeated:
+        # RFC 5280 4.2 paragraph 2: "A certificate MUST NOT include more than one instance of a
+        # particular extension." A profile rule rather than a DER spelling, so it applies on the
+        # BER path too. Sections 5.2 and 5.3 (CRL and CRL entry extensions) state no such rule,
+        # which is why this is not in `parse_extensions`.
+        message = (
+            "extension(s) "
+            + ", ".join(".".join(map(str, oid)) for oid in repeated)
+            + " appear more than once (RFC 5280 4.2)"
+        )
+        if not lenient_values:
+            raise CertificateError(message, rule="duplicate-extension")
+        findings.append(Defect(rule="duplicate-extension", message=message, offset=None))
+
     return Certificate(
         raw=parts.raw,
         tbs_certificate=parts.tbs_certificate,
@@ -224,7 +257,7 @@ def parse_certificate(
         subject=parse_name(head[4]),
         validity=_read_validity(head[3]),
         subject_public_key_info=parts.subject_public_key_info,
-        extensions=_read_extensions(rest, finding),
+        extensions=extensions,
         defects=tuple(findings),
     )
 
@@ -297,6 +330,16 @@ def _read_time(node: Node) -> datetime.datetime:
     if node.tag.number == 24 and content is not None:
         return check_generalized_time(content)
     raise CertificateError(f"a Time is UTCTime or GeneralizedTime, found tag {node.tag!r}")
+
+
+def _duplicated(extensions: tuple[Extension, ...]) -> tuple[tuple[int, ...], ...]:
+    seen: set[tuple[int, ...]] = set()
+    repeated: list[tuple[int, ...]] = []
+    for ext in extensions:
+        if ext.oid in seen and ext.oid not in repeated:
+            repeated.append(ext.oid)
+        seen.add(ext.oid)
+    return tuple(repeated)
 
 
 def _read_extensions(
