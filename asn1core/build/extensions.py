@@ -67,7 +67,9 @@ from typing import Literal
 from ..cert import Extension
 from ..der import validate_der
 from ..errors import Asn1Error, BuildError
+from ..node import decode
 from ..oid import parse_oid_string
+from ..tag import Tag, TagClass
 from .general_names import general_names
 from .names import Profile, check_profile
 from .primitives import (
@@ -101,6 +103,7 @@ __all__ = [
     "NO_REV_AVAIL_OID",
     "PRIVATE_KEY_USAGE_PERIOD_OID",
     "REASON_CODES",
+    "SUBJECT_DIRECTORY_ATTRIBUTES_OID",
     "ExtensionSpec",
     "access_description",
     "authority_info_access",
@@ -132,6 +135,7 @@ __all__ = [
     "private_key_usage_period",
     "reason_code",
     "subject_alt_name",
+    "subject_directory_attributes",
     "subject_info_access",
     "subject_key_identifier",
     "user_notice_qualifier",
@@ -146,6 +150,8 @@ ID_QT_CPS = (1, 3, 6, 1, 5, 5, 7, 2, 1)
 ID_QT_UNOTICE = (1, 3, 6, 1, 5, 5, 7, 2, 2)
 #: ``id-ce-privateKeyUsagePeriod ::= { id-ce 16 }`` (RFC 5280 A.2).
 PRIVATE_KEY_USAGE_PERIOD_OID = (*_CE, 16)
+#: ``id-ce-subjectDirectoryAttributes ::= { id-ce 9 }`` (RFC 5280 4.2.1.8).
+SUBJECT_DIRECTORY_ATTRIBUTES_OID = (*_CE, 9)
 ID_AD_OCSP = (1, 3, 6, 1, 5, 5, 7, 48, 1)
 ID_AD_CA_ISSUERS = (1, 3, 6, 1, 5, 5, 7, 48, 2)
 ID_AD_TIME_STAMPING = (1, 3, 6, 1, 5, 5, 7, 48, 3)
@@ -590,6 +596,53 @@ def private_key_usage_period(
         implicit(1, generalized_time(not_after)) if not_after is not None else None,
     )
     return _typed(PRIVATE_KEY_USAGE_PERIOD_OID, body, critical, False)
+
+
+def subject_directory_attributes(*attributes: bytes, critical: bool | None = None) -> ExtensionSpec:
+    """``SubjectDirectoryAttributes ::= SEQUENCE SIZE (1..MAX) OF Attribute`` (RFC 5280 4.2.1.8).
+
+    Each argument is one encoded ``Attribute ::= SEQUENCE { type OBJECT IDENTIFIER, values SET OF
+    AttributeValue }`` (build one with `csr_attribute`; the values are the caller's DER, since
+    ``AttributeValue ::= ANY DEFINED BY AttributeType``). The attributes stay in the order given: a
+    SEQUENCE OF is not sorted by DER, only a SET OF is (X.690 11.6, kept inside each Attribute).
+
+    Refused: no attributes (SIZE (1..MAX)); an attribute that is not that structure; an attribute
+    with an empty value SET (RFC 5280 A.1: "at least one value is required"). 4.2.1.8 says
+    "Conforming CAs MUST mark this extension as non-critical", so that is the default and the
+    recorded mandate.
+    """
+    if not attributes:
+        raise BuildError(
+            "SubjectDirectoryAttributes is SIZE (1..MAX) OF Attribute (RFC 5280 4.2.1.8)",
+            rule="sda-empty",
+        )
+    for attr in attributes:
+        try:
+            node, end = decode(attr, der=True)
+        except Asn1Error as exc:
+            raise BuildError(
+                f"an Attribute is not canonical DER: {exc}", rule="sda-attribute"
+            ) from exc
+        kids = node.children
+        if (
+            end != len(attr)
+            or node.tag != Tag(16, True, TagClass.universal)
+            or kids is None
+            or len(kids) != 2
+            or kids[0].tag != Tag(6, False, TagClass.universal)
+            or kids[1].tag != Tag(17, True, TagClass.universal)
+        ):
+            raise BuildError(
+                "an Attribute is SEQUENCE { type OBJECT IDENTIFIER, values SET OF } (RFC 5280 A.1)",
+                rule="sda-attribute",
+            )
+        if not kids[1].children:
+            raise BuildError(
+                "an Attribute needs at least one value (RFC 5280 A.1)", rule="sda-attribute-empty"
+            )
+    return _typed(
+        SUBJECT_DIRECTORY_ATTRIBUTES_OID, sequence(*attributes), critical, False, "non-critical"
+    )
 
 
 def _reason_flags(reasons: Iterable[str | int]) -> bytes:
