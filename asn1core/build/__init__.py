@@ -166,6 +166,7 @@ from .primitives import (
     utf8_string,
     visible_string,
 )
+from .roundtrip import tbs_certificate_from
 
 __all__ = [
     "ANY_POLICY",
@@ -282,6 +283,7 @@ __all__ = [
     "subject_public_key_info",
     "tbs_cert_list",
     "tbs_certificate",
+    "tbs_certificate_from",
     "terminal_type_attribute",
     "time",
     "tlv",
