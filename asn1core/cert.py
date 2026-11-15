@@ -100,6 +100,15 @@ class Certificate:
     defects: tuple[Defect, ...] = ()
 
     @property
+    def x509_version(self) -> int:
+        """The certificate version 1, 2 or 3 (RFC 5280 4.1.2.1); ``version`` is the wire INTEGER.
+
+        A.1: ``Version ::= INTEGER { v1(0), v2(1), v3(2) }``, so this is ``version + 1``, the number
+        ``build.tbs_certificate(version=)`` takes.
+        """
+        return self.version + 1
+
+    @property
     def critical_extensions(self) -> tuple[Extension, ...]:
         return tuple(ext for ext in self.extensions if ext.critical)
 
