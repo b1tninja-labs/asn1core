@@ -76,6 +76,7 @@ __all__ = [
     "ID_ALG_UNSIGNED",
     "algorithm_identifier",
     "certificate",
+    "dsa_public_key",
     "ec_public_key",
     "okp_public_key",
     "rsa_public_key",
@@ -89,6 +90,7 @@ __all__ = [
 ID_ALG_UNSIGNED = (1, 3, 6, 1, 5, 5, 7, 6, 36)
 
 _EC_PUBLIC_KEY = (1, 2, 840, 10045, 2, 1)
+_ID_DSA = (1, 2, 840, 10040, 4, 1)
 _RSA_ENCRYPTION = (1, 2, 840, 113549, 1, 1, 1)
 _ID_CE_SKI = (2, 5, 29, 14)
 _ID_CE_KU = (2, 5, 29, 15)
@@ -138,6 +140,30 @@ def ec_public_key(curve: str | tuple[int, ...], point: bytes) -> bytes:
     return subject_public_key_info(
         algorithm_identifier(_EC_PUBLIC_KEY, object_identifier(curve)), point
     )
+
+
+def dsa_public_key(
+    y: int, p: int | None = None, q: int | None = None, g: int | None = None
+) -> bytes:
+    """A DSA SPKI: id-dsa and ``DSAPublicKey ::= INTEGER`` as the subjectPublicKey (RFC 3279 2.3.2).
+
+    With ``p``, ``q`` and ``g`` all given the parameters are ``Dss-Parms ::= SEQUENCE { p INTEGER,
+    q INTEGER, g INTEGER }`` (2.3.2 paragraphs 4-5). With none given the parameters are *absent*,
+    never NULL: "When omitted, the parameters component MUST be omitted entirely. That is, the
+    AlgorithmIdentifier MUST be a SEQUENCE of one component: the OBJECT IDENTIFIER id-dsa"
+    (paragraph 3), the form whose domain parameters are inherited from the issuer (paragraph 6).
+    "The DSA public key MUST be ASN.1 DER encoded as an INTEGER" (paragraph 7), as the content of
+    the BIT STRING. A partial set has no encoding and is refused. All integers are positive.
+    """
+    given = [value for value in (p, q, g) if value is not None]
+    if given and len(given) != 3:
+        raise BuildError("Dss-Parms carries p, q and g together or not at all", rule="dsa-key")
+    if y <= 0 or any(value <= 0 for value in given):
+        raise BuildError("DSA y, p, q and g are positive integers", rule="dsa-key")
+    parameters = None
+    if p is not None and q is not None and g is not None:
+        parameters = sequence(integer(p), integer(q), integer(g))
+    return subject_public_key_info(algorithm_identifier(_ID_DSA, parameters), integer(y))
 
 
 def okp_public_key(algorithm: str | tuple[int, ...], key: bytes) -> bytes:
