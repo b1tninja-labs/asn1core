@@ -1,0 +1,44 @@
+{
+ "artifact": "asn1core.certdata.fragment.expectations",
+ "version": 1,
+ "source": {
+  "path": "M:\\trustatlas\\raw\\mozilla.nss.certdata.txt",
+  "octets": 1356175
+ },
+ "anchors": {
+  "GlobalSign Root CA": {
+   "der_octets": 889,
+   "sha256": "ebd41040e4bb3ec742c9e381d31ef2a41a48b6685c96e7cef3c1df6cd4331c99",
+   "spki_sha256": "2bcee858158cf5465fc9d76f0dfa312fef25a4dca8501da9b46b67d1fbfa1b64",
+   "subject": "CN=GlobalSign Root CA,OU=Root CA,O=GlobalSign nv-sa,C=BE",
+   "not_before": "1998-09-01T12:00:00Z",
+   "not_after": "2028-01-28T12:00:00Z"
+  },
+  "Entrust.net Premium 2048 Secure Server CA": {
+   "der_octets": 1070,
+   "sha256": "6dc47172e01cbcb0bf62580d895fe2b8ac9ad4f873801e0c10b9c837d21eb177",
+   "spki_sha256": "1ea3c5e43ed66c2da2983a42a4a79b1e906786ce9f1b58621419a00463a87d38",
+   "subject": "CN=Entrust.net Certification Authority (2048),OU=(c) 1999 Entrust.net Limited,OU=www.entrust.net/CPS_2048 incorp. by ref. (limits liab.),O=Entrust.net",
+   "not_before": "1999-12-24T17:50:51Z",
+   "not_after": "2029-07-24T14:15:12Z"
+  }
+ },
+ "skipped_labels": [
+  "GlobalSign Root CA"
+ ],
+ "malformed_label": "malformed escape witness for GlobalSign Root CA",
+ "single_line_label": "single-line OCTAL witness for Entrust.net Premium 2048 Secure Server CA",
+ "regression": {
+  "subject": "GlobalSign Root CA",
+  "der_octets": 889,
+  "buggy_join_with_newline_octets": 944
+ },
+ "fragment": {
+  "octets": 23643,
+  "sha256": "dbed65536c9f2a02e6fd4b18ce2e46f3330dda46846f4903184567a25e54effa"
+ },
+ "fragment_whole_file": {
+  "octets": 24474,
+  "sha256": "35a34594bd17a247c89a59e3d63b003dbade07d97c3a8be1accde76b78e3c5b5"
+ }
+}

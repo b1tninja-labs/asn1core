@@ -38,3 +38,29 @@ Nothing published. This package exists on disk and nowhere else.
 
 The corpus tests are the gate on any release. Until every named case passes, no version
 number is assigned and no claim in the README should be read as an endorsement.
+
+### Verified
+
+- 2026-11-11 - the anchor-identity freeze holds.
+  `python tests/check_certdata_identity.py` exits 0, printing
+  `IDENTITY OK: 2 anchors`: GlobalSign Root CA at 889 octets (certificate SHA-256
+  `ebd41040...`, SPKI SHA-256 `2bcee858...`) and Entrust.net Premium 2048 Secure Server CA
+  at 1070 octets (`6dc47172...`, SPKI `1ea3c5e4...`). Every field is re-derived from the
+  fixture's own bytes by `cryptography`, not by this package, so agreement is a second
+  implementation rather than a tautology. Recorded as verification only: neither that check nor
+  `tests/fixtures/certdata-fragment.expected.json` was edited or regenerated, so the freeze still
+  attests to the table `sdk-forge/make_certdata_fragment.py` froze. Two facts belong with it.
+
+  **The two SPKI digests differ.** That is the property `trustatlas` waits on: a root and its
+  cross-signed twin share a key while being two certificates, so had these two rows carried one
+  key digest the fixture could not tell them apart and the join would be untestable.
+
+  **The freeze covers anchors, not the size of the fixture.** The same JSON pins the bytes twice,
+  over two regions, and both measure true. `fragment` is 23,643 octets / `dbed6553...` -
+  everything after the `# --- vendored objects below` marker, the objects and nothing else,
+  because a file cannot carry the digest of itself. `fragment_whole_file` is 24,474 octets /
+  `35a34594...`, that body plus its eight-line header. The two differ by exactly the 831-octet
+  header, so neither pin is stale and neither substitutes for the other: a test that reads
+  `fragment.octets` as the length of the file fails with 24,474 against 23,643, which looks like
+  corruption and is only the wrong region. `tests/check_certdata_fragment.py` hashes the body and
+  prints the whole-file length in its summary line - two numbers in one run, both correct.
