@@ -1361,12 +1361,6 @@ class PrivateKeyUsagePeriod:
     not_before: datetime.datetime | None
     not_after: datetime.datetime | None
 
-    @property
-    def empty(self) -> bool:
-        """Neither bound present, which the A.2 comment says "MUST" not happen. Reported, not
-        enforced: RFC 3280 section 4.2.1.4 states it as a rule for CAs."""
-        return self.not_before is None and self.not_after is None
-
 
 def parse_private_key_usage_period(value: bytes) -> PrivateKeyUsagePeriod:
     """PrivateKeyUsagePeriod (id-ce 16), RFC 5280 Appendix A.2; the prose is RFC 3280 4.2.1.4.
@@ -1378,6 +1372,11 @@ def parse_private_key_usage_period(value: bytes) -> PrivateKeyUsagePeriod:
     `DerViolation` for fractional seconds, a missing Z or missing seconds). Criticality ("MUST NOT
     generate ... a critical private key usage period extension") and the order of the two bounds
     are the caller's.
+
+    An empty SEQUENCE is refused (rule ``pkup-empty``): the normative module itself says "either
+    notBefore or notAfter MUST be present" (A.2 paragraph 20), which is a rule on the value and not a
+    rule addressed to CAs, so it is treated as `parse_issuing_distribution_point` treats what its
+    module comment forbids.
     """
     children = list(_sequence(_whole(value, "PrivateKeyUsagePeriod"), "PrivateKeyUsagePeriod"))
     bounds: list[datetime.datetime | None] = [None, None]
@@ -1389,6 +1388,11 @@ def parse_private_key_usage_period(value: bytes) -> PrivateKeyUsagePeriod:
             bounds[number] = check_generalized_time(payload)
     if children:
         raise ExtensionError(f"unexpected element in PrivateKeyUsagePeriod: {children[0].tag!r}")
+    if bounds[0] is None and bounds[1] is None:
+        raise ExtensionError(
+            "PrivateKeyUsagePeriod carries neither notBefore nor notAfter (RFC 5280 A.2)",
+            rule="pkup-empty",
+        )
     return PrivateKeyUsagePeriod(bounds[0], bounds[1])
 
 

@@ -206,7 +206,6 @@ def test_private_key_usage_period_both_bounds() -> None:
         datetime.datetime(2026, 1, 1, tzinfo=UTC),
         datetime.datetime(2027, 6, 15, 12, 30, 45, tzinfo=UTC),
     )
-    assert not period.empty
 
 
 def test_private_key_usage_period_each_bound_alone_and_neither() -> None:
@@ -215,8 +214,6 @@ def test_private_key_usage_period_each_bound_alone_and_neither() -> None:
     assert only_after.not_after is not None
     only_before = parse_private_key_usage_period(seq(tlv(0x80, T0)))
     assert only_before.not_after is None
-    # A.2 comment "either notBefore or notAfter MUST be present": reported for pkix, not refused.
-    assert parse_private_key_usage_period(seq()).empty
 
 
 def test_private_key_usage_period_tags_are_implicit_generalized_time() -> None:
@@ -359,3 +356,14 @@ def test_qualifiers_agree_with_cryptography() -> None:
     assert read[1].explicit_text.text == notice.explicit_text
     assert read[1].notice_ref.organization.text == notice.notice_reference.organization
     assert list(read[1].notice_ref.notice_numbers) == notice.notice_reference.notice_numbers
+
+
+def test_an_empty_private_key_usage_period_is_refused() -> None:
+    """RFC 5280 A.2 paragraph 20, in the normative module: "either notBefore or notAfter MUST be present"
+    (row ``dk.pkup-empty``). The same principle as `issuingDistributionPoint`: what the module forbids is
+    refused, what binds only the CA is reported. An earlier reading reported the empty period as data."""
+    with pytest.raises(ExtensionError) as caught:
+        parse_private_key_usage_period(seq())
+    assert caught.value.rule == "pkup-empty"
+    assert parse_private_key_usage_period(seq(tlv(0x80, T0))).not_before is not None
+    assert parse_private_key_usage_period(seq(tlv(0x81, T1))).not_after is not None
