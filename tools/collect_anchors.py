@@ -241,6 +241,23 @@ def _load_der_dir(
     return [(file.stem, file.read_bytes()) for file in sorted(path.glob("*.der"))], []
 
 
+def _source_digest(kind: str, path: pathlib.Path, pairs: list[tuple[str, bytes]]) -> str:
+    """The digest that stands for one input in the artifact's provenance.
+
+    A file input is its own bytes. A directory input (``der-dir``) has no bytes of its own: reading it as
+    a file raises PermissionError on Windows and IsADirectoryError elsewhere, which is what this used to
+    do. It is the files the loader read instead: each name with the digest of its content, in sorted
+    order, so one more file, one fewer or one changed changes the digest and the same files give the same
+    one.
+    """
+    if kind != "der-dir":
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    outer = hashlib.sha256()
+    for label, der in sorted(pairs, key=lambda pair: pair[0]):
+        outer.update(label.encode("utf-8") + b"\x00" + hashlib.sha256(der).digest())
+    return outer.hexdigest()
+
+
 _LOADERS = {"pem": _load_pem, "certdata": _load_certdata, "der-dir": _load_der_dir}
 
 
@@ -294,7 +311,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"cannot read {location}: {exc}", file=sys.stderr)
             refused.append({"from": location, "reason": f"read: {type(exc).__name__}"})
             continue
-        sources[location] = hashlib.sha256(path.read_bytes()).hexdigest()
+        sources[location] = _source_digest(kind, path, pairs)
         refused.extend({"from": location, **r} for r in rejects)
         rows.extend(_identity(der, source=location, label=label) for label, der in pairs)
 
