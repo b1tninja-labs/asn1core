@@ -166,6 +166,14 @@ from .primitives import (
     utf8_string,
     visible_string,
 )
+from .resources import (
+    INHERIT,
+    as_identifiers,
+    as_identifiers_value,
+    ip_addr_blocks,
+    ip_addr_blocks_value,
+    ip_family,
+)
 from .roundtrip import tbs_certificate_from
 
 __all__ = [
@@ -183,6 +191,7 @@ __all__ = [
     "ID_QT_UNOTICE",
     "ID_RDNA_UNSIGNED",
     "ID_RSASSA_PSS",
+    "INHERIT",
     "KEY_USAGE_BITS",
     "NO_REV_AVAIL_OID",
     "PRIVATE_KEY_USAGE_PERIOD_OID",
@@ -194,6 +203,8 @@ __all__ = [
     "Profile",
     "access_description",
     "algorithm_identifier",
+    "as_identifiers",
+    "as_identifiers_value",
     "attribute",
     "authority_info_access",
     "authority_key_identifier",
@@ -238,8 +249,11 @@ __all__ = [
     "inhibit_any_policy",
     "integer",
     "invalidity_date",
+    "ip_addr_blocks",
+    "ip_addr_blocks_value",
     "ip_address",
     "ip_constraint",
+    "ip_family",
     "issuer_alt_name",
     "issuing_distribution_point",
     "key_identifier_sha1",
