@@ -22,7 +22,7 @@ Update the affected row in the same commit that changes the behaviour.
 
 ## 2. Reading certificates that were actually issued
 
-| Obligation | Spec | Status | Where | Evidence / next step |
+| Obligation | Spec | Status | Where | Evidence |
 |---|---|---|---|---|
 | `dk.printable-charset` | (strict); X.680 41.4 Table 10 | `[ok]` | `der.check_printable_string` | `tests/test_structure_corpus.py::test_printable_string_outside_table_10_is_refused_by_rule_on_the_der_path_only` |
 | `dk.printable-lenient` | keep the octets, report the defect, DER spelling rules still enforced; X.680 41.4; RFC 5280 4.1.2.4, 4.1.2.6 | `[ok]` | `node.decode(lenient_values=True)`, `Node.defects`, `iter_defects`, and pass-through on `signed_document_parts`, `certificate_parts`, `parse_certificate`, `issuer`, `subject`, `tbs_certificate`, `subject_public_key_info`, `spki_sha256`; `Certificate.defects`, `CertificateParts.defects` | `tests/test_lenient_values.py::test_strict_refuses_and_lenient_reads_with_original_octets`, `::test_lenient_still_enforces_der_spelling_rules`. Written 2026-11-13 after certledger's suite went red (15 failures, `&` in a logged certificate) |
