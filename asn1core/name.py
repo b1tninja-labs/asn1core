@@ -193,10 +193,7 @@ class Name:
         # Consistent with __eq__ in both directions: RDN order is significant and attribute order
         # inside an RDN is not, so the attributes are sorted before hashing.
         return hash(
-            tuple(
-                tuple(sorted((attr.oid, normalize_value(attr.value)) for attr in rdn))
-                for rdn in self.rdnsets
-            )
+            tuple(tuple(sorted(_comparison_key(attr) for attr in rdn)) for rdn in self.rdnsets)
         )
 
     def __str__(self) -> str:
@@ -296,6 +293,24 @@ def normalize_value(text: str) -> str:
     return insignificant_space(prepare_mapped(text))
 
 
+_DOMAIN_COMPONENT = (0, 9, 2342, 19200300, 100, 1, 25)  # RFC 4519 domainComponent; RFC 5280 A.1
+
+
+def _comparison_key(attr: Attribute) -> tuple[tuple[int, ...], str]:
+    """The pair two attributes are compared and hashed by.
+
+    Every attribute is prepared by RFC 4518 (`normalize_value`, RFC 5280 7.1) except domainComponent:
+    RFC 5280 7.3 paragraph 2, which 7.1 paragraph 7 sends DC comparison to, asks for "a case-insensitive
+    exact match". A DomainComponent is an IA5String (A.1), so the fold is ASCII's alone: StringPrep's
+    mapping, normalization and insignificant-space handling would call two DC values equal that the
+    standard calls different. A label may be an A-label (``xn--``); converting a U-label to an A-label is
+    how a name is *written* (RFC 9549 2.4), not a step of comparing it, so nothing is converted here.
+    """
+    if attr.oid == _DOMAIN_COMPONENT:
+        return attr.oid, "".join(chr(ord(c) + 32) if "A" <= c <= "Z" else c for c in attr.value)
+    return attr.oid, normalize_value(attr.value)
+
+
 def names_equal(left: Name, right: Name) -> bool:
     """§7.1's DN match: same number of RDNs, pairing in the same order, attributes pairing within."""
     if len(left.rdnsets) != len(right.rdnsets):
@@ -326,9 +341,9 @@ def _rdns_match(left: tuple[Attribute, ...], right: tuple[Attribute, ...]) -> bo
         return False
     pool = list(right)
     for attr in left:
-        prepared = normalize_value(attr.value)
+        prepared = _comparison_key(attr)
         for index, candidate in enumerate(pool):
-            if attr.oid == candidate.oid and prepared == normalize_value(candidate.value):
+            if prepared == _comparison_key(candidate):
                 pool.pop(index)
                 break
         else:

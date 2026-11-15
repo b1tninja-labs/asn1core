@@ -330,3 +330,38 @@ def test_names_that_are_not_names_are_refused(label: str, raw: bytes) -> None:
     with pytest.raises(CertificateError, match=r"[A-Za-z]"):
         parse_name(node)
     assert label
+
+
+DC = (0, 9, 2342, 19200300, 100, 1, 25)
+
+
+def test_domain_component_compares_by_ascii_case_insensitive_exact_match() -> None:
+    """RFC 5280 7.3 paragraph 2 (reached from 7.1 paragraph 7): domainComponent values are compared by
+    "a case-insensitive exact match", not by the RFC 4518 StringPrep every other attribute gets (row
+    ``dk.name-dc-compare``). A DomainComponent is an IA5String (A.1), so the fold is ASCII's.
+    """
+    left = _dn(_rdn((DC, "Example")), _rdn((DC, "COM")))
+    assert names_equal(left, _dn(_rdn((DC, "example")), _rdn((DC, "com"))))
+    assert names_equal(left, _dn(_rdn((DC, "EXAMPLE")), _rdn((DC, "Com"))))
+    # "Exact": StringPrep would call these equal (insignificant spaces, a no-break space, ligatures
+    # and the Unicode case map); the standard's rule does not.
+    for different in ("example ", " example", "exam ple", "example\u00a0", "EXAMPLE\u0301"):
+        assert not names_equal(_dn(_rdn((DC, "example"))), _dn(_rdn((DC, different)))), repr(
+            different
+        )
+    assert not names_equal(_dn(_rdn((DC, "xn--bcher-kva"))), _dn(_rdn((DC, "bücher"))))
+    # An ACE label differs from its neighbour only by case: still equal.
+    assert names_equal(_dn(_rdn((DC, "XN--BCHER-KVA"))), _dn(_rdn((DC, "xn--bcher-kva"))))
+    # Every other attribute keeps the RFC 4518 rule (7.1): the change is for DC alone.
+    assert names_equal(_dn(_rdn((CN, "Example Corp"))), _dn(_rdn((CN, " example  corp "))))
+
+
+def test_domain_component_hash_agrees_with_equality() -> None:
+    """``Name.__hash__`` must use the same key as ``==``, or equal names land in different buckets."""
+    left = _dn(_rdn((DC, "Example")), _rdn((DC, "COM")))
+    right = _dn(_rdn((DC, "example")), _rdn((DC, "com")))
+    assert left == right
+    assert hash(left) == hash(right)
+    other = _dn(_rdn((DC, "example ")), _rdn((DC, "com")))
+    assert left != other
+    assert len({left, right, other}) == 2
