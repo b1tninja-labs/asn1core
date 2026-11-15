@@ -168,18 +168,39 @@ def check_bit_string(content: bytes, *, offset: int | None = None) -> tuple[int,
 
 
 def check_set_of(node: Node) -> None:
-    """Assert DER ordering of SET OF components by their encoded bytes.
+    """Assert that the components of a universal 17 are in a DER order: SET OF or SET.
 
-    X.509 compares relative distinguished names byte-wise during path validation, so a
-    decoder that normalises order silently makes two different names compare equal.
+    Both types encode as tag 17 and a schema-less decoder cannot tell them apart, so the components are
+    accepted when either canonical order holds:
+
+    * SET OF, X.690 (02/2021) 11.6: ascending as octet strings, the shorter padded at its trailing end
+      with 0-octets. A definite-length encoding is never a proper prefix of another, so the first
+      differing octet decides and the padding changes no verdict.
+    * SET, 10.3 with X.680 8.6: distinct tags, ascending by (class, number) with universal, application,
+      context-specific, private in that order. The constructed bit is not part of the order.
+
+    Two components with the same tag can only be a SET OF, so the encoding order alone decides there.
+    That keeps relative distinguished names enforced: X.509 compares them byte-wise during path
+    validation, so a decoder that normalises order silently makes two different names compare equal.
+
+    Stated limit: a SET OF of a CHOICE whose alternatives differ only by the constructed bit, if
+    mis-ordered, can read as a valid SET, because tag order ignores that bit and no schema is available.
     """
-    encodings = [child.raw for child in node.children]
-    if encodings != sorted(encodings):
-        raise DerViolation(
-            "SET OF components are not in DER order",
-            rule="set-of-unsorted",
-            offset=None,
-        )
+    children = node.children
+    encodings = [child.raw for child in children]
+    width = max((len(encoding) for encoding in encodings), default=0)
+    padded = [encoding.ljust(width, b"\x00") for encoding in encodings]
+    if padded == sorted(padded):
+        return
+    keys = [(child.tag.tag_class.value, child.tag.number) for child in children]
+    if len(set(keys)) == len(keys) and keys == sorted(keys):
+        return
+    raise DerViolation(
+        "components are in neither canonical DER order: not SET OF encoding order (X.690 11.6) "
+        "and not SET tag order (X.690 10.3)",
+        rule="set-of-unsorted",
+        offset=None,
+    )
 
 
 # Rec. ITU-T X.680 (02/2021) §41.4 Table 10: the characters PrintableString may contain. Transcribed as data
