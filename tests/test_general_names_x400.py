@@ -168,9 +168,7 @@ def test_the_known_extension_attributes_are_decoded() -> None:
         attr(99, pr("whatever")),
     ]
     ordered = sorted(attrs)
-    # BER framing: the codec's schema-free SET check cannot tell attribute 16's SET (tag order) from
-    # a SET OF, see test_a_set_in_tag_order_that_is_not_encoding_order_is_refused_by_the_codec
-    value = read(addr(bsa(), t(0x31, *ordered)), der=False).value  # type: ignore[attr-defined]
+    value = read(addr(bsa(), t(0x31, *ordered))).value  # type: ignore[attr-defined]
     by_type = {e.type: e.value for e in value.extension_attributes}
     assert by_type[1] == "CN"
     assert by_type[2] == "tx"
@@ -493,11 +491,6 @@ def test_a_real_certificate_carries_the_x400_and_edi_names() -> None:
     assert decoded[1].value.party_name == ChoiceString("utf8String", "Party")
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="decode(der=True) treats every SET as a SET OF and sorts by encoding; X.690 10.3 orders a "
-    "SET by tag, and UnformattedPostalAddress (SEQUENCE 16 before TeletexString 20) is such a SET",
-)
 def test_a_set_in_tag_order_that_is_not_encoding_order_is_refused_by_the_codec() -> None:
     # Valid DER by X.690 10.3 (tag 16 then tag 20), refused by the schema-free check of the codec.
     decode(t(0x31, seq(pr("l1")), t(0x14, b"tx")), der=True)
