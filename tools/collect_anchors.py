@@ -46,8 +46,13 @@ from typing import Any
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from asn1core import Asn1Error, parse_certificate  # noqa: E402
+from asn1core import Asn1Error, Certificate, CertificateError, parse_certificate  # noqa: E402
 from asn1core.errors import DerViolation  # noqa: E402 - the "legal BER, forbidden spelling" verdict
+from asn1core.extensions import (  # noqa: E402
+    parse_basic_constraints,
+    parse_extended_key_usage,
+    parse_key_usage,
+)
 from asn1core.pem import ArmourError  # noqa: E402
 from asn1core.pem import certificates as armour_certificates  # noqa: E402
 
@@ -167,6 +172,108 @@ def parse_certdata(text: str) -> tuple[list[tuple[str, bytes]], list[dict[str, A
     return out, refused
 
 
+# What a CA certificate's usage extensions say (row dk.anchors-usage). Section numbers are RFC 5280.
+_BASIC_CONSTRAINTS = (2, 5, 29, 19)  # 4.2.1.9
+_KEY_USAGE = (2, 5, 29, 15)  # 4.2.1.3
+_EXTENDED_KEY_USAGE = (2, 5, 29, 37)  # 4.2.1.12
+
+# 4.2.1.12 paragraphs 11 and 13-18. The serverAuth and clientAuth labels follow verified erratum 5802, which
+# removes "WWW" (these purposes are used for servers and clients that are not web applications). Erratum
+# 6414 only rewords which key-usage bits are consistent with serverAuth; this collector reports the two
+# extensions and asserts no consistency between them, so it changes no output.
+_PURPOSES: dict[tuple[int, ...], tuple[str, str]] = {
+    (2, 5, 29, 37, 0): ("anyExtendedKeyUsage", "any extended key usage (4.2.1.12 paragraph 11)"),
+    (1, 3, 6, 1, 5, 5, 7, 3, 1): ("serverAuth", "TLS server authentication"),
+    (1, 3, 6, 1, 5, 5, 7, 3, 2): ("clientAuth", "TLS client authentication"),
+    (1, 3, 6, 1, 5, 5, 7, 3, 3): ("codeSigning", "Signing of downloadable executable code"),
+    (1, 3, 6, 1, 5, 5, 7, 3, 4): ("emailProtection", "Email protection"),
+    (1, 3, 6, 1, 5, 5, 7, 3, 8): ("timeStamping", "Binding the hash of an object to a time"),
+    (1, 3, 6, 1, 5, 5, 7, 3, 9): ("OCSPSigning", "Signing OCSP responses"),
+}
+
+
+def _dotted(arcs: tuple[int, ...]) -> str:
+    return ".".join(str(arc) for arc in arcs)
+
+
+def _render_basic_constraints(value: bytes) -> dict[str, Any]:
+    decoded = parse_basic_constraints(value)
+    return {"ca": decoded.ca, "path_len": decoded.path_len}
+
+
+def _render_key_usage(value: bytes) -> dict[str, Any]:
+    decoded = parse_key_usage(value)
+    return {
+        "bits": list(decoded.names),
+        "unnamed_bits": sorted(bit for bit in decoded.bits if bit > 8),
+    }
+
+
+def _render_extended_key_usage(value: bytes) -> dict[str, Any]:
+    purposes = parse_extended_key_usage(value)
+    named = [_PURPOSES[arcs][0] for arcs in purposes if arcs in _PURPOSES]
+    return {
+        "oids": [_dotted(arcs) for arcs in purposes],
+        "purposes": named,
+        "any_extended_key_usage": (2, 5, 29, 37, 0) in purposes,
+        "unrecognised": [_dotted(arcs) for arcs in purposes if arcs not in _PURPOSES],
+        "labels": {
+            _PURPOSES[arcs][0]: _PURPOSES[arcs][1] for arcs in purposes if arcs in _PURPOSES
+        },
+    }
+
+
+def _extension_report(cert: Certificate, oid: tuple[int, ...], render: Any) -> dict[str, Any]:
+    """One extension's presence, criticality and decoded value, or the reason it could not be read.
+
+    ``status`` is ``absent``, ``ok``, ``duplicated`` (RFC 5280 4.2 paragraph 2 forbids it; every instance is
+    listed, none is picked) or ``undecodable`` (the value is not that extension's structure). A duplicated
+    or undecodable extension is reported, never dropped: a trust inventory that silently lost it would
+    understate what a store holds.
+    """
+    found = [ext for ext in cert.extensions if ext.oid == oid]
+    report: dict[str, Any] = {"present": bool(found), "critical": None, "count": len(found)}
+    if not found:
+        return {**report, "status": "absent"}
+
+    def read(ext: Any) -> dict[str, Any]:
+        try:
+            return {"status": "ok", **render(ext.value)}
+        except Asn1Error as exc:
+            return {"status": "undecodable", "error": f"{type(exc).__name__}: {str(exc)[:120]}"}
+
+    if len(found) == 1:
+        return {**report, "critical": found[0].critical, **read(found[0])}
+    instances = [{"critical": ext.critical, **read(ext)} for ext in found]
+    for instance in instances:
+        instance.pop("status", None)
+    return {**report, "status": "duplicated", "instances": instances}
+
+
+def _usage_extensions(cert: Certificate) -> dict[str, Any]:
+    return {
+        "basic_constraints": _extension_report(cert, _BASIC_CONSTRAINTS, _render_basic_constraints),
+        "key_usage": _extension_report(cert, _KEY_USAGE, _render_key_usage),
+        "extended_key_usage": _extension_report(
+            cert, _EXTENDED_KEY_USAGE, _render_extended_key_usage
+        ),
+    }
+
+
+def _read_certificate(der: bytes, *, strict_der: bool) -> Certificate:
+    """`parse_certificate`, except that a repeated extension is kept and recorded instead of refused.
+
+    A certificate whose only fault is a duplicated extension is still a certificate a store may trust, so it
+    is read once more with ``lenient_values=True`` and the defect travels with the row (``defects``).
+    """
+    try:
+        return parse_certificate(der, der=strict_der)
+    except CertificateError as exc:
+        if exc.rule != "duplicate-extension":
+            raise
+        return parse_certificate(der, der=strict_der, lenient_values=True)
+
+
 def _identity(der: bytes, *, source: str, label: str | None) -> dict[str, Any]:
     """One anchor's identity from its stored DER, or a refusal record naming the reason.
 
@@ -177,13 +284,13 @@ def _identity(der: bytes, *, source: str, label: str | None) -> dict[str, Any]:
     """
     flagged = False
     try:
-        cert = parse_certificate(der, der=True)
+        cert = _read_certificate(der, strict_der=True)
         spelling = "der"
     except DerViolation as first:
         # Legal BER, forbidden spelling. Keep it, but say so: a non-canonical anchor is still the key
         # it is, and silently dropping it would understate what a store trusts.
         try:
-            cert = parse_certificate(der, der=False)
+            cert = _read_certificate(der, strict_der=False)
         except Asn1Error as retry:
             return {
                 "source": source,
@@ -212,7 +319,13 @@ def _identity(der: bytes, *, source: str, label: str | None) -> dict[str, Any]:
         "source": source,
         "label": label,
         "expired": cert.validity.not_after < datetime.datetime.now(datetime.UTC),
+        "extensions": _usage_extensions(cert),
         **({"non_canonical": True} if flagged else {}),
+        **(
+            {"defects": [{"rule": d.rule, "message": d.message} for d in cert.defects]}
+            if cert.defects
+            else {}
+        ),
     }
 
 
