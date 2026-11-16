@@ -50,7 +50,7 @@ from dataclasses import dataclass
 
 from .der import check_bit_string
 from .errors import CertificateError
-from .node import Node, decode
+from .node import Defect, Node, decode
 from .oid import decode_oid, parse_oid_string
 from .tag import Tag, TagClass
 
@@ -67,14 +67,19 @@ __all__ = [
     "AlgorithmIdentifier",
     "DsaParameters",
     "DsaPublicKey",
+    "EcKeyMaterial",
     "EcPublicKey",
+    "KeyMaterial",
     "OkpPublicKey",
     "PublicKey",
     "PublicKeyError",
+    "RawKeyMaterial",
+    "RsaKeyMaterial",
     "RsaPublicKey",
     "SignatureValueError",
     "SubjectPublicKeyInfo",
     "UnknownKey",
+    "key_material",
     "parse_algorithm_identifier",
     "parse_dsa_parameters",
     "parse_ecdsa_signature",
@@ -245,6 +250,213 @@ def parse_spki(buffer: bytes, *, der: bool = True) -> SubjectPublicKeyInfo:
     return SubjectPublicKeyInfo(
         algorithm=algorithm, key=_read_key(algorithm, unused, data, der=der), raw=node.raw
     )
+
+
+# --- a typed view of the key, for a screener (row dk.key-material) -------------------------------------
+
+# RFC 5480 section 2.1.1.1 names the curves secp256r1, secp384r1 and secp521r1; FIPS 186 calls them
+# P-256, P-384 and P-521, which is the name a screener keys on. Both are kept.
+_CURVE_NAMES = {
+    parse_oid_string("1.2.840.10045.3.1.7"): ("P-256", "secp256r1"),
+    parse_oid_string("1.3.132.0.34"): ("P-384", "secp384r1"),
+    parse_oid_string("1.3.132.0.35"): ("P-521", "secp521r1"),
+}
+
+# RFC 9881 section 2 paragraph 7 (id-ml-dsa-44, -65, -87 under 2.16.840.1.101.3.4.3) and section 4
+# paragraph 8 (ML-DSA-44-PublicKey ::= OCTET STRING (SIZE (1312)), 1952 and 2592). Erratum 8699 confirms
+# 2592: Appendix A prints 2602, a typo, and section 4 is right.
+_ML_DSA = {
+    parse_oid_string("2.16.840.1.101.3.4.3.17"): ("ML-DSA-44", 1312),
+    parse_oid_string("2.16.840.1.101.3.4.3.18"): ("ML-DSA-65", 1952),
+    parse_oid_string("2.16.840.1.101.3.4.3.19"): ("ML-DSA-87", 2592),
+}
+_OKP_NAMES = {
+    ID_X25519: ("montgomery", "X25519"),
+    ID_X448: ("montgomery", "X448"),
+    ID_ED25519: ("eddsa", "Ed25519"),
+    ID_ED448: ("eddsa", "Ed448"),
+}
+
+
+@dataclass(frozen=True, slots=True)
+class EcKeyMaterial:
+    """An EC key as fixed-width big-endian octets (RFC 5480 section 2.2).
+
+    ``x`` and ``y`` are as wide as the curve's field (32, 48, 66 octets for P-256, P-384, P-521), with
+    leading zeros kept; for a curve this module does not name the width comes from the length of the
+    point. A compressed point (first octet 0x02 or 0x03) has ``y`` None, because computing it needs a
+    modular square root, which is key arithmetic and belongs to ``sigwire[verify]``; ``y_parity`` is its
+    low bit, which the first octet carries. **Whether the point is on the curve is not checked here,
+    for the same reason.**
+    """
+
+    algorithm: tuple[int, ...]
+    curve: tuple[int, ...]
+    curve_name: str | None  # "P-256", "P-384", "P-521"; None for any other named curve
+    curve_sec_name: str | None  # "secp256r1", ...
+    point: bytes  # the ECPoint octets as sent
+    x: bytes
+    y: bytes | None
+    compressed: bool
+    y_parity: int
+
+
+@dataclass(frozen=True, slots=True)
+class RsaKeyMaterial:
+    """An RSA key (RFC 8017 appendix A.1.1): modulus n and public exponent e as integers."""
+
+    algorithm: tuple[int, ...]  # rsaEncryption, id-RSASSA-PSS or id-RSAES-OAEP
+    modulus: int
+    exponent: int
+    defects: tuple[Defect, ...] = ()  # only ever non-empty under ``key_material(lenient=True)``
+
+    @property
+    def modulus_bits(self) -> int:
+        return self.modulus.bit_length()
+
+    @property
+    def modulus_bytes(self) -> bytes:
+        """The modulus as minimal big-endian octets, no leading zero."""
+        return self.modulus.to_bytes((self.modulus.bit_length() + 7) // 8, "big")
+
+
+@dataclass(frozen=True, slots=True)
+class RawKeyMaterial:
+    """Any other key: the algorithm and the key octets, uninterpreted.
+
+    ``family`` is ``"eddsa"`` (Ed25519, Ed448), ``"montgomery"`` (X25519, X448), ``"ml-dsa"``, ``"dsa"``
+    or ``"other"``. ``key`` is the BIT STRING content after the unused-bits octet; for DSA it is the DER
+    of ``DSAPublicKey ::= INTEGER`` (RFC 3279 section 2.3.2).
+    """
+
+    algorithm: tuple[int, ...]
+    family: str
+    algorithm_name: str | None
+    key: bytes
+    unused_bits: int
+    parameters: bytes | None  # the AlgorithmIdentifier parameters TLV as sent, or None when absent
+
+
+KeyMaterial = EcKeyMaterial | RsaKeyMaterial | RawKeyMaterial
+
+
+def key_material(spki: bytes, *, der: bool = True, lenient: bool = False) -> KeyMaterial:
+    """The key in a SubjectPublicKeyInfo (RFC 5280 section 4.1) as a typed, screener-ready value.
+
+    Everything `parse_spki` refuses is refused here, with `PublicKeyError`: the SPKI structure, the
+    named-curve rule and a first octet other than 0x04, 0x02, 0x03 (RFC 5480 2.2 paragraph 5, which bars
+    the hybrid forms too), an ECPoint of the wrong length for its curve, unused bits, a non-positive RSA
+    modulus or exponent, an Ed25519-family key of the wrong size. On top of that an ML-DSA key must be
+    exactly 1312, 1952 or 2592 octets with absent parameters (RFC 9881 sections 2 and 4).
+
+    **No point is checked against its curve and no point is decompressed.** That is modular arithmetic on
+    curve constants, asn1core's stated non-goal; ``sigwire[verify]`` does it. An off-curve point comes
+    back as the bytes it was.
+
+    ``lenient=True`` changes one thing, in the way `decode(lenient_values=True)` does: an RSA modulus or
+    exponent written with its sign bit set and no padding octet, which as an INTEGER is negative (X.690
+    8.3.2) and which real trust stores contain (Microsoft's 512-bit "Root Agency" test root), is read as
+    the unsigned number every RSA implementation means and listed in ``RsaKeyMaterial.defects`` (rule
+    ``rsa-negative-modulus``). A screener of issued keys wants those keys, not a refusal. Zero is still
+    refused, and so is every other fault.
+    """
+    try:
+        info = parse_spki(spki, der=der)
+    except PublicKeyError:
+        recovered = _lenient_rsa(spki, der=der) if lenient else None
+        if recovered is None:
+            raise
+        return recovered
+    algorithm, key = info.algorithm, info.key
+    if isinstance(key, EcPublicKey):
+        return _ec_material(algorithm.oid, key)
+    if isinstance(key, RsaPublicKey):
+        return RsaKeyMaterial(algorithm.oid, key.modulus, key.public_exponent)
+    node, _ = decode(spki, der=der)
+    unused, data = check_bit_string(node.children[1].payload or b"")
+    parameters = algorithm.parameters.raw if algorithm.parameters is not None else None
+    oid = algorithm.oid
+    if oid in _ML_DSA:
+        name, size = _ML_DSA[oid]
+        if algorithm.parameters is not None:
+            raise PublicKeyError(f"parameters MUST be absent for {name} (RFC 9881 section 2)")
+        _whole_octets(unused, f"an {name} public key")
+        if len(data) != size:
+            raise PublicKeyError(
+                f"{name} public key is {len(data)} octets, expected {size} (RFC 9881 section 4)"
+            )
+        return RawKeyMaterial(oid, "ml-dsa", name, data, 0, None)
+    if oid in _OKP_NAMES:
+        family, name = _OKP_NAMES[oid]
+        return RawKeyMaterial(oid, family, name, data, unused, None)
+    if oid == ID_DSA:
+        return RawKeyMaterial(oid, "dsa", None, data, unused, parameters)
+    return RawKeyMaterial(oid, "other", None, data, unused, parameters)
+
+
+def _lenient_rsa(spki: bytes, *, der: bool) -> RsaKeyMaterial | None:
+    """The RSA key of an SPKI whose only fault is a sign bit on the modulus or exponent, else None.
+
+    None means "not that fault", and the caller re-raises the original error. Everything else
+    `parse_spki` checks is checked again here, so leniency covers one defect and nothing more.
+    """
+    node, end = decode(spki, der=der)
+    if end != len(spki) or node.tag != _SEQUENCE or len(node.children) != 2:
+        return None
+    algorithm = parse_algorithm_identifier(node.children[0])
+    bits = node.children[1]
+    if algorithm.oid not in (ID_RSA_ENCRYPTION, ID_RSASSA_PSS, ID_RSAES_OAEP):
+        return None
+    if algorithm.oid == ID_RSA_ENCRYPTION and not algorithm.parameters_null:
+        return None
+    if bits.tag != _BIT_STRING or bits.payload is None:
+        return None
+    unused, data = check_bit_string(bits.payload)
+    if unused:
+        return None
+    inner, inner_end = decode(data, der=der)
+    if inner_end != len(data) or inner.tag != _SEQUENCE or len(inner.children) != 2:
+        return None
+    values: list[int] = []
+    defects: list[Defect] = []
+    for child, what in zip(inner.children, ("modulus", "publicExponent"), strict=True):
+        if child.tag != _INTEGER or not child.payload:
+            return None
+        value = int.from_bytes(child.payload, "big")
+        if value == 0:
+            return None
+        if child.payload[0] & 0x80:
+            defects.append(
+                Defect(
+                    rule="rsa-negative-modulus",
+                    message=f"the {what} INTEGER has its sign bit set and no padding octet, so as written "
+                    "it is negative (X.690 8.3.2); read as the unsigned number",
+                    offset=None,
+                )
+            )
+        values.append(value)
+    return RsaKeyMaterial(algorithm.oid, values[0], values[1], tuple(defects))
+
+
+def _ec_material(algorithm: tuple[int, ...], key: EcPublicKey) -> EcKeyMaterial:
+    point = key.point
+    compressed = point[0] in (2, 3)
+    body = point[1:]
+    if compressed:
+        width = len(body)
+    elif len(body) % 2:
+        raise PublicKeyError(
+            f"an uncompressed ECPoint holds X and Y of one width, found {len(body)} octets"
+        )
+    else:
+        width = len(body) // 2
+    if width == 0:
+        raise PublicKeyError("the ECPoint holds no coordinate")
+    names = _CURVE_NAMES.get(key.curve, (None, None))
+    x = body[:width]
+    y = None if compressed else body[width:]
+    parity = point[0] & 1 if compressed else body[-1] & 1
+    return EcKeyMaterial(algorithm, key.curve, names[0], names[1], point, x, y, compressed, parity)
 
 
 def _read_key(algorithm: AlgorithmIdentifier, unused: int, data: bytes, *, der: bool) -> PublicKey:
