@@ -14,6 +14,8 @@ Run status is expected to be red until the corresponding obligation in PLAN.md i
 
 from __future__ import annotations
 
+from typing import cast
+
 import pytest
 
 from asn1core import (
@@ -31,6 +33,7 @@ from asn1core import (
     encode_length,
     encode_tag,
 )
+from asn1core.length import check_length_canonical
 
 # ---------------------------------------------------------------------------
 # Defect 1: high-tag-number decoding. These are snmpy's exact wrong answers.
@@ -239,6 +242,90 @@ def test_nonminimal_length_accepted_by_ber_refused_by_der() -> None:
         assert node.raw == raw
         with pytest.raises(DerViolation):
             decode(raw, der=True)
+
+
+def test_inplace_length_check_refuses_every_form_reencoding_refuses() -> None:
+    """The in-place walk replaced ``octets != encode_length(length)``.
+
+    A form that comparison refuses must still raise ``DerViolation`` with rule
+    ``length-not-minimal`` and the same offset, and a form it accepts must still pass.
+    ``04 81 80`` is the minimal encoding of 128 and its body octet is 0x80; that byte is
+    the value, not an extra length octet, and refusing it would be a new rule.
+    """
+    lengths = (
+        0,
+        1,
+        127,
+        128,
+        255,
+        256,
+        257,
+        32768,
+        65535,
+        65536,
+        16777215,
+        16777216,
+    )
+    samples: list[tuple[bytes, int, int | None]] = []
+    for length in lengths:
+        canonical = encode_length(length)
+        samples.append((canonical, length, 4))
+        width = max((length.bit_length() + 7) // 8, 1)
+        body = length.to_bytes(width, "big")
+        samples.append((bytes([0x80 | (width + 1), 0x00]) + body, length, 4))
+        if length < 0x80:
+            samples.append((bytes([0x81, length]), length, None))
+    samples.append((encode_length(128), 200, 11))
+    samples.append((b"", 0, 0))
+    samples.append((b"\x80", 0, 3))
+    samples.append((b"\x81\x81", 128, 6))
+
+    refused = 0
+    accepted = 0
+    for octets, length, offset in samples:
+        reencoded = encode_length(length)
+        if octets == reencoded:
+            check_length_canonical(octets, length, offset=offset)
+            accepted += 1
+            continue
+        with pytest.raises(DerViolation) as caught:
+            check_length_canonical(octets, length, offset=offset)
+        assert caught.value.rule == "length-not-minimal", octets.hex()
+        assert caught.value.offset == offset, octets.hex()
+        refused += 1
+    assert accepted == len(lengths)
+    assert refused == len(samples) - accepted
+
+    with pytest.raises(DerViolation) as message:
+        check_length_canonical(bytes.fromhex("817f"), 127, offset=4)
+    assert str(message.value) == (
+        "length 127 encoded in 2 octets, not the minimal form [length-not-minimal] (at offset 4)"
+    )
+
+    with pytest.raises(ValueError, match=r"length must be non-negative, got -1") as negative_encode:
+        encode_length(-1)
+    with pytest.raises(ValueError, match=r"length must be non-negative, got -1") as negative_check:
+        check_length_canonical(b"\x00", -1)
+    assert str(negative_check.value) == str(negative_encode.value)
+
+    with pytest.raises(TypeError) as bool_encode:
+        encode_length(True)
+    with pytest.raises(TypeError) as bool_check:
+        check_length_canonical(b"\x00", True)
+    assert str(bool_check.value) == str(bool_encode.value)
+
+    # A list of the canonical octets compares unequal to encode_length's bytes. Accepting
+    # it would be the in-place check treating any sequence as the wire.
+    with pytest.raises(DerViolation) as listed:
+        check_length_canonical(cast(bytes, [127]), 127, offset=8)
+    assert listed.value.rule == "length-not-minimal"
+    assert listed.value.offset == 8
+
+    check_length_canonical(cast(bytes, memoryview(encode_length(256))), 256, offset=2)
+    with pytest.raises(DerViolation) as viewed:
+        check_length_canonical(cast(bytes, memoryview(b"\x81\x7f")), 127, offset=2)
+    assert viewed.value.rule == "length-not-minimal"
+    assert viewed.value.offset == 2
 
 
 def test_indefinite_length_is_ber_only_and_terminated_by_parsing() -> None:

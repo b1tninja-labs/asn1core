@@ -182,20 +182,46 @@ def decode_oid(content: bytes, *, offset: int | None = None) -> tuple[int, ...]:
 
 
 def check_oid(content: bytes, *, offset: int | None = None) -> tuple[int, ...]:
-    """Decode and assert canonicality by requiring the bytes to be the ones we would write.
+    """Decode, then refuse a subidentifier that starts with a zero base-128 group.
 
-    Re-encoding and comparing octets catches every non-minimal spelling at once - a first pair
-    in continuation form while still under 128, a subidentifier with a leading zero group, and
-    anything of the same kind. It deliberately does not catch *semantic* disagreement: snmpy's
-    `B4 03` is valid DER for 2.6579, and refusing it here would be inventing a rule. That defect
-    belongs to snmpy's encoder, and `PLAN.md` says so instead of smuggling it in here.
+    X.690 (02/2021) 8.19.2. Once ``decode_oid`` has accepted the framing, that group is the
+    only way these octets differ from the bytes ``encode_oid`` would write for the same
+    arcs, so the check walks the octets already on the wire. ``encode_oid`` still runs when
+    the check refuses, and only then, so the refusal can name the canonical bytes.
+
+    The check deliberately does not catch *semantic* disagreement: snmpy's `B4 03` is valid
+    DER for 2.6579, and refusing it here would be inventing a rule. That defect belongs to
+    snmpy's encoder, and `PLAN.md` says so instead of smuggling it in here.
     """
     arcs = decode_oid(content, offset=offset)
+    if _oid_is_minimal(content, arcs):
+        return arcs
     canonical = encode_oid(arcs)
-    if content != canonical:
-        raise DerViolation(
-            f"OID is not canonical: {content.hex()} would be written as {canonical.hex()}",
-            rule="oid-arc-nonminimal",
-            offset=offset,
-        )
-    return arcs
+    raise DerViolation(
+        f"OID is not canonical: {content.hex()} would be written as {canonical.hex()}",
+        rule="oid-arc-nonminimal",
+        offset=offset,
+    )
+
+
+def _oid_is_minimal(content: object, arcs: tuple[int, ...]) -> bool:
+    """Whether ``content`` is the minimal encoding of ``arcs``.
+
+    Byte strings are compared in place. Any other object is compared with ``encode_oid``,
+    which is what a non-byte buffer used to be compared with.
+    """
+    if isinstance(content, (bytes, bytearray)):
+        return _oid_bytes_are_minimal(content)
+    return content == encode_oid(arcs)
+
+
+def _oid_bytes_are_minimal(content: bytes | bytearray) -> bool:
+    """True when no subidentifier on the wire starts with a zero base-128 group."""
+    start = 0
+    for index, octet in enumerate(content):
+        if octet & 0x80:
+            continue
+        if content[start] == 0x80:
+            return False
+        start = index + 1
+    return start == len(content)

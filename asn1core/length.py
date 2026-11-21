@@ -112,10 +112,43 @@ def check_length_canonical(octets: bytes, length: int, *, offset: int | None = N
     ``04 81 7F`` (127 in long form) and ``04 82 00 7F`` (a leading zero octet) are both legal
     BER and illegal DER. They matter beyond tidiness: two encodings of one object mean two
     hashes, two database rows, and a published count that is wrong.
+
+    The octets already on the wire are compared in place with that shortest definite form
+    (X.690 (02/2021) 10.1). BER's permission to spend extra octets is 8.1.3.5 NOTE 2.
     """
-    if octets != encode_length(length):
+    if not _length_matches_minimal(octets, length):
         raise DerViolation(
             f"length {length} encoded in {len(octets)} octets, not the minimal form",
             rule="length-not-minimal",
             offset=offset,
         )
+
+
+def _length_matches_minimal(octets: object, length: int) -> bool:
+    """Whether ``octets`` is the shortest definite encoding of ``length``.
+
+    A byte string is compared in place. Any other object is compared with the bytes
+    ``encode_length`` returns, so a non-byte buffer keeps the old answer. A length that is
+    not a non-negative ``int`` still raises ``TypeError`` or ``ValueError``.
+    """
+    if isinstance(octets, (bytes, bytearray)):
+        return _definite_length_is_minimal(octets, length)
+    return octets == encode_length(length)
+
+
+def _definite_length_is_minimal(octets: bytes | bytearray, length: int) -> bool:
+    if not isinstance(length, int) or isinstance(length, bool):
+        raise TypeError(f"length must be int, got {type(length).__name__}")
+    if length < 0:
+        raise ValueError(f"length must be non-negative, got {length}")
+    if length < 0x80:
+        return len(octets) == 1 and octets[0] == length
+    count = (length.bit_length() + 7) // 8
+    if len(octets) != count + 1 or octets[0] != (0x80 | count):
+        return False
+    value = length
+    for index in range(count, 0, -1):
+        if octets[index] != (value & 0xFF):
+            return False
+        value >>= 8
+    return value == 0

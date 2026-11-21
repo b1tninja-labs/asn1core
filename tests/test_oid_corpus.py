@@ -15,6 +15,8 @@ is identity substitution across implementations.
 
 from __future__ import annotations
 
+from typing import cast
+
 import pytest
 
 from asn1core import (
@@ -168,3 +170,104 @@ def test_unbounded_arc_accumulation_is_refused() -> None:
     """Twenty continuation octets with no terminator: a named error, not a giant integer."""
     with pytest.raises(DecodeError):
         decode_oid(bytes([0x81] * 20))
+
+
+def _pad_subidentifier(content: bytes, which: int) -> bytes:
+    """Prefix one subidentifier with 0x80, a leading base-128 group of zero."""
+    start = 0
+    seen = 0
+    for index, octet in enumerate(content):
+        if octet & 0x80:
+            continue
+        if seen == which:
+            return content[:start] + b"\x80" + content[start:]
+        seen += 1
+        start = index + 1
+    raise AssertionError(f"OID has no subidentifier {which}")
+
+
+def _leading_subidentifier_octets(content: bytes) -> list[int]:
+    start = 0
+    leaders: list[int] = []
+    for index, octet in enumerate(content):
+        if octet & 0x80:
+            continue
+        leaders.append(content[start])
+        start = index + 1
+    return leaders
+
+
+def test_inplace_oid_check_refuses_every_form_reencoding_refuses() -> None:
+    """The in-place walk replaced ``content != encode_oid(decode_oid(content))``.
+
+    A leading 0x80 on any subidentifier is a form that re-encode refuses. An 0x80 that is
+    not leading is the minimal encoding of a zero base-128 group in the middle, and
+    ``encode_oid((2, 16384))`` is ``81 80 50``: refusing that octet would be a new rule.
+    """
+    contents = [bytes.fromhex(hex_content) for _, hex_content in CANONICAL]
+    interior = encode_oid((2, 16384))
+    assert interior == bytes.fromhex("818050")
+    assert 0x80 in interior
+    assert 0x80 not in _leading_subidentifier_octets(interior)
+    contents.append(interior)
+    contents.append(encode_oid((1, 3, 16384)))
+
+    refused = 0
+    for content in contents:
+        arcs = decode_oid(content)
+        assert encode_oid(arcs) == content
+        assert check_oid(content, offset=6) == arcs
+        subidentifiers = len(arcs) - 1
+        for which in range(subidentifiers):
+            padded = _pad_subidentifier(content, which)
+            assert decode_oid(padded) == arcs
+            assert padded != content
+            with pytest.raises(DerViolation) as caught:
+                check_oid(padded, offset=6)
+            assert caught.value.rule == "oid-arc-nonminimal"
+            assert caught.value.offset == 6
+            assert f"would be written as {content.hex()}" in str(caught.value)
+            refused += 1
+            doubled = _pad_subidentifier(padded, which)
+            assert decode_oid(doubled) == arcs
+            with pytest.raises(DerViolation) as caught_twice:
+                check_oid(doubled, offset=None)
+            assert caught_twice.value.rule == "oid-arc-nonminimal"
+            assert caught_twice.value.offset is None
+            refused += 1
+    assert refused > 0
+
+    with pytest.raises(DerViolation) as message:
+        check_oid(bytes.fromhex("8001"), offset=2)
+    assert str(message.value) == (
+        "OID is not canonical: 8001 would be written as 01 [oid-arc-nonminimal] (at offset 2)"
+    )
+
+    truncated = bytes.fromhex("81")
+    with pytest.raises(TruncatedError) as via_decode:
+        decode_oid(truncated, offset=9)
+    with pytest.raises(TruncatedError) as via_check:
+        check_oid(truncated, offset=9)
+    assert type(via_check.value) is type(via_decode.value)
+    assert via_check.value.offset == via_decode.value.offset
+    assert str(via_check.value) == str(via_decode.value)
+
+    with pytest.raises(DecodeError) as empty_decode:
+        decode_oid(b"", offset=4)
+    with pytest.raises(DecodeError) as empty_check:
+        check_oid(b"", offset=4)
+    assert type(empty_check.value) is type(empty_decode.value)
+    assert not isinstance(empty_check.value, DerViolation)
+    assert empty_check.value.offset == empty_decode.value.offset
+    assert str(empty_check.value) == str(empty_decode.value)
+
+    # Same two shapes the length check pins down: a list is not the bytes encode_oid
+    # returns, and a memoryview of the wire is.
+    with pytest.raises(AttributeError):
+        check_oid(cast(bytes, [0x00]), offset=1)
+    viewed = memoryview(bytes.fromhex("2b8001"))
+    with pytest.raises(DerViolation) as viewed_error:
+        check_oid(cast(bytes, viewed), offset=5)
+    assert viewed_error.value.rule == "oid-arc-nonminimal"
+    assert viewed_error.value.offset == 5
+    assert check_oid(cast(bytes, memoryview(bytes.fromhex("2b01"))), offset=5) == (1, 3, 1)
