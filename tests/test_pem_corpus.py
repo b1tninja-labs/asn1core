@@ -202,7 +202,7 @@ def test_every_admitted_line_ending() -> None:
 
 
 def test_non_canonical_base64_is_accepted_and_marked() -> None:
-    """RFC 4648 §3.2 leaves the final bits of a padded group unspecified; strict refuses the non-zero spelling."""
+    """RFC 4648 §3.5 says the pad bits MUST be zero when encoding and a decoder MAY reject otherwise (§3.2 is only the padding rule); strict refuses the non-zero spelling."""
     text = b"-----BEGIN CERTIFICATE-----\nQW==\n-----END CERTIFICATE-----\n"
     blocks = parse(text)
     assert blocks[0].der == b"A"

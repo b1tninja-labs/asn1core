@@ -229,7 +229,7 @@ def _decode_base64(lines: list[bytes], *, mode: Mode) -> tuple[bytes, bool]:
     if mode == "strict":
         problems = list(_strict_problems(lines))
         if not canonical:
-            problems.append("encapsulated text is not canonical base64 (RFC 4648 section 3.2)")
+            problems.append("encapsulated text is not canonical base64 (RFC 4648 section 3.5)")
         if problems:
             raise ArmourError("not a strict textual encoding: " + "; ".join(problems))
     return bytes(payload), canonical

@@ -26,7 +26,7 @@ from asn1core.build import (
 from asn1core.errors import BuildError
 from asn1core.extensions import DirectoryAttribute, parse_subject_directory_attributes
 
-# id-pda-dateOfBirth 1.3.6.1.5.5.7.9.1 and id-pda-gender 1.3.6.1.5.5.7.9.3 (RFC 3739 3.2.2)
+# id-pda-dateOfBirth 1.3.6.1.5.5.7.9.1 and id-pda-gender 1.3.6.1.5.5.7.9.3 (RFC 3739 Appendix A.1, the 1988 ASN.1 module; 3.2.2 only names the attributes)
 DOB = bytes.fromhex("06082b06010505070901")
 GENDER = bytes.fromhex("06082b06010505070903")
 GT = bytes.fromhex("180f") + b"19700101120000Z"
