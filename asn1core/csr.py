@@ -16,10 +16,11 @@ What is checked, each from the ASN.1 of §4.1 in a module that is ``IMPLICIT TAG
 * each ``Attribute`` is ``SEQUENCE { type OID, values SET SIZE(1..MAX) }``; an empty set is refused
   (rule ``csr-attribute-values``).
 
-Attribute values are returned as the stored TLVs, uninterpreted, except by `requested_extensions`, which
-reads the one attribute this layer knows: ``extensionRequest``, RFC 2985 §5.4.2, 1.2.840.113549.1.9.14.
-Whether the request's *signature verifies*, and whether its attributes (a challenge password, an
-extension request) may be honoured, are the issuer's decisions and not made here.
+Attribute values are returned as the stored TLVs, uninterpreted, except by the two readers this layer
+has. `requested_extensions` reads ``extensionRequest`` (RFC 2985 §5.4.2, 1.2.840.113549.1.9.14) and
+`challenge_password` reads ``challengePassword`` (RFC 2985 §5.4.1, 1.2.840.113549.1.9.7). Whether the
+request's *signature verifies*, and whether those attributes may be honoured, are the issuer's
+decisions and not made here.
 """
 
 from __future__ import annotations
@@ -29,21 +30,34 @@ from dataclasses import dataclass
 from .cert import Extension, parse_extensions
 from .errors import CertificateError
 from .name import Name, parse_name
+from .name import _attribute as _directory_string
 from .node import Defect, Node, decode
 from .oid import decode_oid
 from .tag import Tag, TagClass
 from .x509 import signed_document_parts
 
 __all__ = [
+    "ID_PKCS9_CHALLENGE_PASSWORD",
     "ID_PKCS9_EXTENSION_REQUEST",
     "CertificationRequest",
     "RequestAttribute",
+    "challenge_password",
     "parse_csr",
     "requested_extensions",
 ]
 
+#: RFC 2985 Appendix A: ``pkcs-9-at-challengePassword OBJECT IDENTIFIER ::= {pkcs-9 7}``.
+ID_PKCS9_CHALLENGE_PASSWORD = (1, 2, 840, 113549, 1, 9, 7)
+
 #: RFC 2985: ``pkcs-9-at-extensionRequest ::= {pkcs-9 14}``.
 ID_PKCS9_EXTENSION_REQUEST = (1, 2, 840, 113549, 1, 9, 14)
+
+# RFC 2985 Appendix A: ``pkcs-9-ub-challengePassword ::= pkcs-9-ub-pkcs9String ::= 255``.
+_CHALLENGE_PASSWORD_UB = 255
+
+# X.520 §6 ``DirectoryString``: TeletexString, PrintableString, BMPString, UniversalString, UTF8String.
+# Tag numbers are X.680 Table 8, the same map `name.py` decodes.
+_DIRECTORY_STRING_TAGS = frozenset({12, 19, 20, 28, 30})
 
 _SEQUENCE = Tag(16, True, TagClass.universal)
 _SET = Tag(17, True, TagClass.universal)
@@ -180,3 +194,60 @@ def requested_extensions(request: CertificationRequest) -> tuple[Extension, ...]
         )
     node, _ = decode(found[0].values[0], der=True)
     return parse_extensions(node)
+
+
+def challenge_password(request: CertificationRequest) -> str | None:
+    """The ``challengePassword`` string, or ``None`` when the request does not carry one.
+
+    RFC 2985 §5.4.1 defines one value, ``DirectoryString {pkcs-9-ub-challengePassword}`` (255
+    characters, Appendix A), and says a challenge-password attribute must have a single attribute
+    value. A second attribute, a second value, an empty value set, and a value that is not one of
+    the DirectoryString alternatives are refused.
+    """
+    found = [
+        attribute
+        for attribute in request.attributes
+        if attribute.oid == ID_PKCS9_CHALLENGE_PASSWORD
+    ]
+    if not found:
+        return None
+    if len(found) > 1:
+        raise CertificateError(
+            "challengePassword appears twice and is SINGLE VALUE (RFC 2985 5.4.1)",
+            rule="csr-challenge-password",
+        )
+    values = found[0].values
+    if not values:
+        raise CertificateError(
+            "challengePassword values are a SET and this one is empty",
+            rule="csr-challenge-password",
+        )
+    if len(values) != 1:
+        raise CertificateError(
+            "challengePassword is SINGLE VALUE (RFC 2985 5.4.1)",
+            rule="csr-challenge-password",
+        )
+    node, end = decode(values[0], der=True)
+    if (
+        end != len(values[0])
+        or node.tag.tag_class is not TagClass.universal
+        or node.tag.number not in _DIRECTORY_STRING_TAGS
+    ):
+        raise CertificateError(
+            f"challengePassword is a DirectoryString, found tag {node.tag!r}",
+            rule="csr-challenge-password",
+        )
+    try:
+        _kind, text = _directory_string(node)
+    except CertificateError as exc:
+        raise CertificateError(
+            f"challengePassword is a DirectoryString: {exc}",
+            rule="csr-challenge-password",
+        ) from exc
+    if not 1 <= len(text) <= _CHALLENGE_PASSWORD_UB:
+        raise CertificateError(
+            "challengePassword is DirectoryString {pkcs-9-ub-challengePassword} "
+            f"(SIZE (1..{_CHALLENGE_PASSWORD_UB})), found {len(text)} character(s)",
+            rule="csr-challenge-password",
+        )
+    return text

@@ -17,7 +17,13 @@ from __future__ import annotations
 
 from .cert import Certificate, Extension, parse_certificate, parse_extensions
 from .crl import Crl, Revoked, parse_crl
-from .csr import CertificationRequest, RequestAttribute, parse_csr, requested_extensions
+from .csr import (
+    CertificationRequest,
+    RequestAttribute,
+    challenge_password,
+    parse_csr,
+    requested_extensions,
+)
 from .der import (
     PRINTABLE_ALPHABET,
     check_bit_string,
@@ -149,6 +155,7 @@ __all__ = [
     "Validity",
     "__version__",
     "certificate_parts",
+    "challenge_password",
     "check_bit_string",
     "check_boolean",
     "check_der_generalized_time",
