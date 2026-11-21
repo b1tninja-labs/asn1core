@@ -15,6 +15,8 @@ import pytest
 from asn1core import parse_certificate
 from asn1core.keys import (
     ID_DSA,
+    ID_EC_DH,
+    ID_EC_MQV,
     ID_ED25519,
     ID_RSA_ENCRYPTION,
     DsaParameters,
@@ -142,6 +144,33 @@ def test_ec_hybrid_and_unknown_point_forms_are_refused(first: int) -> None:
 def test_ec_point_length_is_checked_for_p256() -> None:
     with pytest.raises(PublicKeyError, match="expected 65"):
         parse_spki(spki(EC_OID + P256, b"\x04" + bytes(63)))
+
+
+def test_ecdh_and_ecmqv_use_the_named_curve_rules() -> None:
+    """RFC 5480 section 2.1.2: id-ecDH and id-ecMQV use ECParameters and an ECPoint.
+
+    The arcs are section 2.1.2's own: 1.3.132.1.12 and 1.3.132.1.13. The content octets are the
+    base-128 encoding of those arcs, written out so this test does not call an encoder.
+    """
+    assert ID_EC_DH == (1, 3, 132, 1, 12)
+    assert ID_EC_MQV == (1, 3, 132, 1, 13)
+    point = b"\x04" + bytes(range(64))
+    reference = parse_spki(spki(EC_OID + P256, point))
+    # 1.3.132.1.12 and 1.3.132.1.13.
+    for name, body in ((ID_EC_DH, "2b8104010c"), (ID_EC_MQV, "2b8104010d")):
+        algorithm = oid(body)
+        info = parse_spki(spki(algorithm + P256, point))
+        assert info.algorithm.oid == name
+        assert type(info.key) is type(reference.key)
+        assert info.key == EcPublicKey(curve=(1, 2, 840, 10045, 3, 1, 7), point=point)
+        with pytest.raises(PublicKeyError, match="implicitCurve"):
+            parse_spki(spki(algorithm + NULL, point))
+        with pytest.raises(PublicKeyError, match="specifiedCurve"):
+            parse_spki(spki(algorithm + tlv(0x30, b""), point))
+        with pytest.raises(PublicKeyError, match="first octet"):
+            parse_spki(spki(algorithm + P256, b"\x06" + bytes(64)))
+    unknown = parse_spki(spki(oid("2a03") + NULL, b"\x01\x02"))
+    assert isinstance(unknown.key, UnknownKey)
 
 
 def test_key_with_unused_bits_is_refused() -> None:

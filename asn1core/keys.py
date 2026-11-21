@@ -20,6 +20,12 @@ Rules enforced, each read through rfclib on 2026-11-13:
   refused with a named reason. The point's first octet must be 0x04 or 0x02/0x03; anything else
   (the hybrid forms 0x06/0x07 included) MUST be rejected (section 2.2), and the length is checked
   against the curve only for the three NIST curves RFC 5480 makes mandatory in practice.
+* ``id-ecDH`` and ``id-ecMQV`` (RFC 5480 section 2.1.2): the same shape. Section 2.1.2 says the
+  parameters are always ECParameters and MUST always be present, citing section 2.1.1, so a
+  namedCurve is required and implicitCurve and specifiedCurve are refused. Appendix A, under the
+  section 2.1.2 headings, gives each algorithm ``ECPoint ::= OCTET STRING`` and "Parameters are
+  ECParameters"; section 2.1 applies section 2.2's point rules to all three identifiers, so a
+  hybrid point is refused here too.
 * ``id-X25519``, ``id-X448``, ``id-Ed25519``, ``id-Ed448`` (RFC 8410 sections 3 and 4): parameters
   MUST be absent, and the BIT STRING holds exactly the key octets with no unused bits. RFC 8410
   does not restate the lengths; they are 32 (X25519) and 56 (X448) from RFC 7748 section 5, and
@@ -39,9 +45,9 @@ Rules enforced, each read through rfclib on 2026-11-13:
 
 RFC 8410 errata 6263, 6738, 7384 and 8297 are verified and concern sections 7 and 9 and the
 examples; none changes a rule used here. RFC 5480 errata 6670 and 8026 concern section 3 and
-section 4's table. RFC 3279 has five verified errata (307, 2048, 4036, 4102, 7296) and two held
-(1909, 6672), none on section 2.3.1 or 2.3.2; 4036 corrects the order of g in section 2.3.3
-(Diffie-Hellman), not the DSA text.
+section 4's table; none is on section 2.1.1 or 2.1.2. RFC 3279 has five verified errata (307,
+2048, 4036, 4102, 7296) and two held (1909, 6672), none on section 2.3.1 or 2.3.2; 4036 corrects
+the order of g in section 2.3.3 (Diffie-Hellman), not the DSA text.
 """
 
 from __future__ import annotations
@@ -57,6 +63,8 @@ from .tag import Tag, TagClass
 __all__ = [
     "ID_DSA",
     "ID_ECDSA_PUBLIC_KEY",
+    "ID_EC_DH",
+    "ID_EC_MQV",
     "ID_ED448",
     "ID_ED25519",
     "ID_RSAES_OAEP",
@@ -90,6 +98,8 @@ ID_RSA_ENCRYPTION = parse_oid_string("1.2.840.113549.1.1.1")
 ID_RSAES_OAEP = parse_oid_string("1.2.840.113549.1.1.7")  # RFC 4055 section 4.1
 ID_RSASSA_PSS = parse_oid_string("1.2.840.113549.1.1.10")  # RFC 4055 section 3.1
 ID_ECDSA_PUBLIC_KEY = parse_oid_string("1.2.840.10045.2.1")  # RFC 5480 section 2.1.1
+ID_EC_DH = parse_oid_string("1.3.132.1.12")  # RFC 5480 section 2.1.2
+ID_EC_MQV = parse_oid_string("1.3.132.1.13")  # RFC 5480 section 2.1.2
 ID_X25519 = parse_oid_string("1.3.101.110")  # RFC 8410 section 3
 ID_X448 = parse_oid_string("1.3.101.111")
 ID_ED25519 = parse_oid_string("1.3.101.112")
@@ -472,7 +482,7 @@ def _read_key(algorithm: AlgorithmIdentifier, unused: int, data: bytes, *, der: 
             raise PublicKeyError("NULL parameters carry content")
         _whole_octets(unused, "RSAPublicKey")
         return _read_rsa(data, der=der)
-    if oid == ID_ECDSA_PUBLIC_KEY:
+    if oid in (ID_ECDSA_PUBLIC_KEY, ID_EC_DH, ID_EC_MQV):
         return _read_ec(algorithm, unused, data)
     if oid in _OKP_LENGTH:
         if algorithm.parameters is not None:
@@ -587,7 +597,10 @@ def _read_dsa(algorithm: AlgorithmIdentifier, unused: int, data: bytes) -> DsaPu
 def _read_ec(algorithm: AlgorithmIdentifier, unused: int, data: bytes) -> EcPublicKey:
     params = algorithm.parameters
     if params is None:
-        raise PublicKeyError("id-ecPublicKey parameters MUST be present (RFC 5480 2.1.1)")
+        raise PublicKeyError(
+            "id-ecPublicKey, id-ecDH and id-ecMQV parameters MUST be present "
+            "(RFC 5480 2.1.1 and 2.1.2)"
+        )
     if params.tag == _NULL:
         raise PublicKeyError("implicitCurve MUST NOT be used in PKIX (RFC 5480 2.1.1)")
     if params.tag == _SEQUENCE:
