@@ -90,6 +90,11 @@ __all__ = [
 ID_ALG_UNSIGNED = (1, 3, 6, 1, 5, 5, 7, 6, 36)
 
 _EC_PUBLIC_KEY = (1, 2, 840, 10045, 2, 1)
+_EC_ALGORITHMS = {
+    "id-ecPublicKey": _EC_PUBLIC_KEY,
+    "id-ecDH": (1, 3, 132, 1, 12),  # RFC 5480 2.1.2
+    "id-ecMQV": (1, 3, 132, 1, 13),  # RFC 5480 2.1.2
+}
 _ID_DSA = (1, 2, 840, 10040, 4, 1)
 _RSA_ENCRYPTION = (1, 2, 840, 113549, 1, 1, 1)
 _ID_CE_SKI = (2, 5, 29, 14)
@@ -133,13 +138,30 @@ def rsa_public_key(modulus: int, exponent: int) -> bytes:
     )
 
 
-def ec_public_key(curve: str | tuple[int, ...], point: bytes) -> bytes:
-    """An EC SPKI: id-ecPublicKey with the curve's OID as ``namedCurve`` and the point octets as the
+def ec_public_key(
+    curve: str | tuple[int, ...],
+    point: bytes,
+    *,
+    algorithm: str | tuple[int, ...] = _EC_PUBLIC_KEY,
+) -> bytes:
+    """An EC SPKI: an EC algorithm with the curve's OID as ``namedCurve`` and the point octets as the
     key (RFC 5480 2.1.1, 2.2). The point is the caller's encoding (uncompressed ``04 || X || Y`` for
-    the curves the reader checks); no arithmetic is done on it."""
-    return subject_public_key_info(
-        algorithm_identifier(_EC_PUBLIC_KEY, object_identifier(curve)), point
-    )
+    the curves the reader checks); no arithmetic is done on it.
+
+    ``algorithm`` is id-ecPublicKey (the default, so a call without it is byte-for-byte what it always
+    was), or one of the two "restricted" identifiers of RFC 5480 2.1.2, id-ecDH (1.3.132.1.12) and
+    id-ecMQV (1.3.132.1.13), given as an OID tuple or by the names ``"id-ecPublicKey"``, ``"id-ecDH"``
+    and ``"id-ecMQV"``. For all three "the parameters are always ECParameters and they MUST always be
+    present", so the namedCurve is written whichever is chosen. Any other algorithm is refused with
+    rule ``ec-algorithm``."""
+    oid = _EC_ALGORITHMS.get(algorithm) if isinstance(algorithm, str) else algorithm
+    if oid is None or oid not in _EC_ALGORITHMS.values():
+        raise BuildError(
+            f"{algorithm!r} is not an EC key algorithm; RFC 5480 2.1 defines id-ecPublicKey, "
+            "id-ecDH and id-ecMQV",
+            rule="ec-algorithm",
+        )
+    return subject_public_key_info(algorithm_identifier(oid, object_identifier(curve)), point)
 
 
 def dsa_public_key(
