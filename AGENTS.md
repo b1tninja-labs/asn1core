@@ -1,7 +1,7 @@
 # Instructions for coding agents
 
-`asn1core` is an ASN.1 BER/DER codec with real code and a green suite - 2020 tests
-(2026-11-16), 90% coverage last measured 2026-11-07, mypy strict, ruff clean.
+`asn1core` is an ASN.1 BER/DER codec with real code and a green suite - 2028 tests
+(2026-11-21), 92% coverage measured the same day, mypy strict, ruff clean.
 `VECTORS.md` is the conformance corpus: **the corpus is the exit test, and not every row in it
 passes yet.** Read the status section below before believing any claim in the README.
 
@@ -26,7 +26,7 @@ Everything here was run in this repository and passed. Use the module form: bare
 `mypy` are not on PATH in this environment.
 
 ```
-python -m pytest -q --cov        # 2020 passed (2026-11-16), coverage floor 85, measured 90% (2026-11-07)
+python -m pytest -q --cov        # 2028 passed (2026-11-21), coverage floor 85, measured 92.35% (2026-11-21)
 python -O -m pytest -q           # same suite, asserts stripped
 python -m ruff check .
 python -m ruff format --check .
@@ -46,24 +46,30 @@ unrelated projects, and a `ruff format .` at that level has already caused damag
 ## Where the specification lives, and where it does not
 
 The normative source for BER and DER is **ITU-T X.680 and X.690, which are not in the RFC
-series**, so `rfclib` cannot answer a question about tag-number encoding or DER canonicalisation.
-Itulib can. `D:\code\itulibrary` holds every in-force edition of the ASN.1 series (X.680-683,
-X.690-697) plus two superseded X.690 editions and Erratum 1, fetched, digested and indexed
-clause by clause. Ask it the way you would ask rfclib, from its own venv:
-`python -m itulib.cli read X.690 8.19.4`, `... search X.680 "PrintableString"`, `... grep X.680
-"TeletexString"`. Cite the edition - rules move between them, and this package's citations name
-02/2021. A clause is a lookup, not a recollection: the two defects found this way were both rules
-stated from memory. `rfclib` remains the authority for the parts that are RFCs:
+series**, so an RFC tool cannot answer a question about tag-number encoding or DER
+canonicalisation. The `primarysource` MCP server serves both: the `itu_*` tools hold every
+in-force edition of the ASN.1 series (X.680-683, X.690-697) plus superseded X.690 editions,
+digested and indexed clause by clause (`itu_read` with `ref="X.690§8.19.4"`, `itu_search`,
+`itu_grep`; pass `edition="X.680"` explicitly, because the default is X.690), and the `rfc_*`
+tools serve the RFC series (`rfc_read`, `rfc_grep`, `rfc_search`, `rfc_info`, `rfc_errata`).
+Cite the edition - rules move between them, and this package's citations name 02/2021. A clause
+is a lookup, not a recollection: the two defects found this way were both rules stated from
+memory. For the parts that are RFCs:
 
-- `rfclib.read("RFC5280§4.1.1.3", view="normative")` - why a signature must be verified over
-  the DER encoding of the TBSCertificate. This is the reason `Node.raw` exists.
-- `rfclib.info("RFC5280")` before citing it: Proposed Standard, 6 verified errata.
-- `rfclib.grep("RFC5280", pattern="keyCompromise")` rather than guessing a section number.
-- Cite with `rfclib.cite(...)`; never paraphrase normative text into a docstring.
+- `rfc_read` of `RFC5280§4.1.1.3` - why a signature must be verified over the DER encoding
+  of the TBSCertificate. This is the reason `Node.raw` exists.
+- `rfc_info` on `RFC5280` before citing it: status, successor, updating RFCs, verified errata.
+- `rfc_grep` with a pattern, for example `keyCompromise`, rather than guessing a section number.
+- `rfc_errata` on the section you implement, and `rfc_cite` for the citation string; never
+  paraphrase normative text into a docstring.
+
+If the `rfc_*` tools answer that the library is empty, the server is reading a stale
+`RFCLIB_HOME`; the same library answers from the command line with that variable unset:
+`env -u RFCLIB_HOME primarysource rfc get RFC5280 --lines 200`.
 
 Every `[verify against X.690]` / `[verify against X.680]` marker was retired on 2026-11-07 against
-the recommendations themselves, fetched and indexed by `D:\code\itulibrary` - `python -m itulib.cli
-read X.690 11.1`. That library, not memory, is the route to a clause, and using it changed three
+the recommendations themselves, through `itu_read` (for example `X.690§11.1`). That, not
+memory, is the route to a clause, and using it changed three
 things here rather than just adding citations: one recorded rule does not exist (X.680 §47.3 bounds
 UTCTime seconds at 00-59), primitive indefinite length turned out to be settled after all (X.690
 §8.1.3.2 a), which is why `node._parse` refuses it), and the DN string tag numbers in `name.py`
