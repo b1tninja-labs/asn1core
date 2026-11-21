@@ -26,6 +26,7 @@ from asn1core import (
     TruncatedError,
     certificate_parts,
     decode,
+    parse_certificate,
     spki_sha256,
     subject_public_key_info,
     tbs_certificate,
@@ -88,6 +89,82 @@ def test_every_part_is_a_contiguous_slice_of_the_original_bytes(fixture: tuple[s
         assert value in der, label
 
 
+def _content_of(raw: bytes) -> bytes:
+    """The contents octets of one definite-length object, taken from the input."""
+    node, end = decode(raw, der=True)
+    assert end == len(raw)
+    if node.payload is not None:
+        return node.payload
+    return b"".join(child.raw for child in node.children)
+
+
+def _wider(tag: int, content: bytes) -> bytes:
+    """The same tag and contents with a long-form length that is longer than necessary.
+
+    X.690 8.1.3.5 leaves extra length octets to the sender; X.690 10.1 requires the shortest
+    form in DER. Equality with this value fails when the reader rebuilds the object.
+    """
+    if len(content) < 0x100:
+        length = bytes([0x82, 0x00, len(content)])
+    else:
+        length = bytes([0x83, 0x00]) + len(content).to_bytes(2, "big")
+    return bytes([tag]) + length + content
+
+
+def test_nonminimal_lengths_are_slices_of_the_input() -> None:
+    """tbsCertificate, the signature algorithm, the signature value and the key are the input's octets.
+
+    Each of the four is written with a length longer than X.690 10.1 allows, and the signature
+    value carries an INTEGER whose length is also longer than necessary. Canonicalising any of
+    them would still be a plausible certificate, and would not be these bytes.
+    """
+    der = (FIXTURES / "root-ecdsa.der").read_bytes()
+    base = certificate_parts(der)
+    tbs_node, tbs_end = decode(base.tbs_certificate, der=True)
+    assert tbs_end == len(base.tbs_certificate)
+    spki_hits = [child for child in tbs_node.children if child.raw == base.subject_public_key_info]
+    assert len(spki_hits) == 1
+    wide_spki = _wider(0x30, _content_of(base.subject_public_key_info))
+    tbs_body = b"".join(
+        wide_spki if child.raw == base.subject_public_key_info else child.raw
+        for child in tbs_node.children
+    )
+    wide_tbs = _wider(0x30, tbs_body)
+    wide_alg = _wider(0x30, _content_of(base.signature_algorithm))
+    odd = bytes.fromhex("02810101")
+    wide_sig = _wider(0x03, b"\x00" + odd)
+    document = _tlv(0x30, wide_tbs + wide_alg + wide_sig)
+
+    parts = certificate_parts(document, der=False)
+    assert parts.raw == document
+    assert (
+        parts.tbs_certificate
+        == document[document.index(wide_tbs) : document.index(wide_tbs) + len(wide_tbs)]
+    )
+    assert parts.subject_public_key_info == wide_spki
+    assert wide_spki in parts.tbs_certificate
+    assert (
+        parts.signature_algorithm
+        == document[document.index(wide_alg) : document.index(wide_alg) + len(wide_alg)]
+    )
+    sig_at = document.index(wide_sig)
+    assert (
+        parts.signature_value
+        == document[sig_at + len(wide_sig) - len(odd) : sig_at + len(wide_sig)]
+    )
+    assert parts.signature_value == odd
+    assert parts.tbs_certificate != base.tbs_certificate
+    assert parts.subject_public_key_info != base.subject_public_key_info
+    assert parts.signature_algorithm != base.signature_algorithm
+    assert parts.signature_value != base.signature_value
+
+    parsed = parse_certificate(document, der=False)
+    assert parsed.tbs_certificate == parts.tbs_certificate
+    assert parsed.subject_public_key_info == parts.subject_public_key_info
+    assert parsed.signature_algorithm_raw == parts.signature_algorithm
+    assert parsed.signature_value == parts.signature_value
+
+
 def test_the_extracted_digests_match_an_independent_implementation(
     fixture: tuple[str, bytes],
 ) -> None:
@@ -146,7 +223,7 @@ def _tlv(tag: int, content: bytes) -> bytes:
     the encoder under test."""
     if len(content) < 0x80:
         length = bytes([len(content)])
-    else:  # pragma: no cover - the synthetic cases below are all short
+    else:
         body = len(content).to_bytes((len(content).bit_length() + 7) // 8, "big")
         length = bytes([0x80 | len(body)]) + body
     return bytes([tag]) + length + content
@@ -231,6 +308,14 @@ def test_a_short_document_is_a_truncation_not_a_shape_error() -> None:
     der = FIXTURES.joinpath("root-rsa.der").read_bytes()
     with pytest.raises(TruncatedError):
         certificate_parts(der[: len(der) // 2])
+
+
+def test_an_empty_input_is_not_a_certificate() -> None:
+    """X.690 8.1.1.1: an encoding is identifier, length, contents and end-of-contents. None are here."""
+    with pytest.raises(TruncatedError):
+        certificate_parts(b"")
+    with pytest.raises(TruncatedError):
+        parse_certificate(b"")
 
 
 def test_the_der_flag_threads_through_to_the_inner_objects() -> None:

@@ -30,6 +30,7 @@ from asn1core import (
     CertificateError,
     DerViolation,
     Node,
+    certificate_parts,
     decode,
     decode_length,
     decode_tag,
@@ -257,6 +258,30 @@ def test_extensions_are_found_past_a_unique_identifier(root_ecdsa: bytes) -> Non
     assert again.version == 2
 
 
+def test_unique_identifiers_do_not_shift_the_extension_slot(root_ecdsa: bytes) -> None:
+    """RFC 5280 4.1: issuerUniqueID is [1] IMPLICIT and subjectUniqueID is [2] IMPLICIT, and
+    extensions stay [3] EXPLICIT after both of them.
+
+    A reader that takes the extensions as the field after the key, or one field further on,
+    returns the unique identifier or nothing. The list and the key are the ones the document had.
+    """
+    cert = parse_certificate(root_ecdsa)
+    children = tbs_children(root_ecdsa)
+    assert children[-1][0] == 0xA3
+    issuer_id = tlv(0x81, b"\x00\xab")
+    subject_id = tlv(0x82, b"\x00\xcd")
+    again = parse_certificate(rebuild([*children[:-1], issuer_id, subject_id, children[-1]], cert))
+    assert [(ext.oid, ext.critical, ext.value) for ext in again.extensions] == [
+        (ext.oid, ext.critical, ext.value) for ext in cert.extensions
+    ]
+    assert again.extensions
+    assert all(ext.raw[0] == 0x30 for ext in again.extensions)
+    assert again.subject_public_key_info == cert.subject_public_key_info
+    assert again.subject_public_key_info in again.tbs_certificate
+    assert again.version == cert.version
+    assert again.signature_value == cert.signature_value
+
+
 # --- the CRL fixture: absent fields that mean something ---------------------------------
 
 
@@ -449,6 +474,58 @@ def test_an_extension_value_that_is_not_an_octet_string_is_rejected(root_ecdsa: 
     children[-1] = context(3, seq(broken, *[c.raw for c in inner.children[1:]]))
     with pytest.raises(CertificateError, match="OCTET STRING"):
         parse_certificate(rebuild(children, cert))
+
+
+def test_a_malformed_extension_does_not_hide_the_rest_of_the_certificate(
+    root_ecdsa: bytes,
+) -> None:
+    """The certificate is one well-framed value even when an extension is not.
+
+    RFC 5280 4.1 puts the signature and the key outside the extensions. A value that is not an
+    OCTET STRING is still an error at `parse_certificate`, and the bytes those two fields occupy
+    stay readable, including the extensions that follow the broken one. A truncated encoding
+    inside an OCTET STRING is the extension's problem: the other extensions and the signature
+    are still the document's.
+    """
+    cert = parse_certificate(root_ecdsa)
+    children = tbs_children(root_ecdsa)
+    slot, _ = decode(children[-1], der=True)
+    inner, _ = decode(slot.children[0].raw, der=True)
+    rest = [child.raw for child in inner.children[1:]]
+    assert rest
+    broken = seq(inner.children[0].children[0].raw, integer(1))
+    children[-1] = context(3, seq(broken, *rest))
+    document = rebuild(children, cert)
+
+    parts = certificate_parts(document)
+    start = content_offset(document)
+    assert parts.tbs_certificate == document[start : start + len(parts.tbs_certificate)]
+    assert parts.signature_algorithm == cert.signature_algorithm_raw
+    assert parts.signature_algorithm in document
+    assert parts.signature_value == cert.signature_value
+    assert b"\x00" + parts.signature_value in document
+    assert parts.subject_public_key_info == cert.subject_public_key_info
+    assert parts.subject_public_key_info in parts.tbs_certificate
+    for raw in rest:
+        assert raw in parts.tbs_certificate
+    with pytest.raises(CertificateError, match="OCTET STRING"):
+        parse_certificate(document)
+
+    first = inner.children[0]
+    assert first.children[-1].raw[0] == 0x04
+    truncated = seq(*[child.raw for child in first.children[:-1]], tlv(0x04, bytes.fromhex("0205")))
+    children[-1] = context(3, seq(truncated, *rest))
+    framed = rebuild(children, cert)
+    parsed = parse_certificate(framed)
+    assert parsed.extensions[0].value == bytes.fromhex("0205")
+    assert [(ext.oid, ext.critical, ext.value) for ext in parsed.extensions[1:]] == [
+        (ext.oid, ext.critical, ext.value) for ext in cert.extensions[1:]
+    ]
+    assert parsed.signature_algorithm_raw == cert.signature_algorithm_raw
+    assert parsed.signature_value == cert.signature_value
+    assert parsed.subject_public_key_info == cert.subject_public_key_info
+    framed_at = content_offset(framed)
+    assert parsed.tbs_certificate == framed[framed_at : framed_at + len(parsed.tbs_certificate)]
 
 
 def test_a_validity_field_that_is_not_a_time_is_rejected(root_ecdsa: bytes) -> None:
