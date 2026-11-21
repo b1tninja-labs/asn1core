@@ -39,11 +39,15 @@ from .x509 import signed_document_parts
 __all__ = [
     "ID_PKCS9_CHALLENGE_PASSWORD",
     "ID_PKCS9_EXTENSION_REQUEST",
+    "ID_PKCS9_UNSTRUCTURED_ADDRESS",
+    "ID_PKCS9_UNSTRUCTURED_NAME",
     "CertificationRequest",
     "RequestAttribute",
     "challenge_password",
     "parse_csr",
     "requested_extensions",
+    "unstructured_address",
+    "unstructured_name",
 ]
 
 #: RFC 2985 Appendix A: ``pkcs-9-at-challengePassword OBJECT IDENTIFIER ::= {pkcs-9 7}``.
@@ -52,12 +56,23 @@ ID_PKCS9_CHALLENGE_PASSWORD = (1, 2, 840, 113549, 1, 9, 7)
 #: RFC 2985: ``pkcs-9-at-extensionRequest ::= {pkcs-9 14}``.
 ID_PKCS9_EXTENSION_REQUEST = (1, 2, 840, 113549, 1, 9, 14)
 
-# RFC 2985 Appendix A: ``pkcs-9-ub-challengePassword ::= pkcs-9-ub-pkcs9String ::= 255``.
+#: RFC 2985: ``pkcs-9-at-unstructuredName ::= {pkcs-9 2}``.
+ID_PKCS9_UNSTRUCTURED_NAME = (1, 2, 840, 113549, 1, 9, 2)
+
+#: RFC 2985: ``pkcs-9-at-unstructuredAddress ::= {pkcs-9 8}``.
+ID_PKCS9_UNSTRUCTURED_ADDRESS = (1, 2, 840, 113549, 1, 9, 8)
+
+# RFC 2985 Appendix A: ``pkcs-9-ub-challengePassword``, ``-unstructuredName`` and
+# ``-unstructuredAddress`` are each ``pkcs-9-ub-pkcs9String ::= 255``.
 _CHALLENGE_PASSWORD_UB = 255
+_UNSTRUCTURED_UB = 255
 
 # X.520 §6 ``DirectoryString``: TeletexString, PrintableString, BMPString, UniversalString, UTF8String.
 # Tag numbers are X.680 Table 8, the same map `name.py` decodes.
 _DIRECTORY_STRING_TAGS = frozenset({12, 19, 20, 28, 30})
+
+# RFC 2985 5.2.2: ``PKCS9String`` is a CHOICE of IA5String (tag 22) and DirectoryString.
+_PKCS9_STRING_TAGS = _DIRECTORY_STRING_TAGS | {22}
 
 _SEQUENCE = Tag(16, True, TagClass.universal)
 _SET = Tag(17, True, TagClass.universal)
@@ -227,27 +242,91 @@ def challenge_password(request: CertificationRequest) -> str | None:
             "challengePassword is SINGLE VALUE (RFC 2985 5.4.1)",
             rule="csr-challenge-password",
         )
-    node, end = decode(values[0], der=True)
+    return _string_value(
+        values[0],
+        "challengePassword",
+        "csr-challenge-password",
+        _DIRECTORY_STRING_TAGS,
+        _CHALLENGE_PASSWORD_UB,
+        "DirectoryString {pkcs-9-ub-challengePassword}",
+    )
+
+
+def unstructured_name(request: CertificationRequest) -> tuple[str, ...]:
+    """The ``unstructuredName`` strings, or ``()`` when the request does not carry the attribute.
+
+    RFC 2985 §5.2.2 gives the syntax ``PKCS9String {pkcs-9-ub-unstructuredName}``, a CHOICE of
+    IA5String and DirectoryString, of 1 to 255 characters (Appendix A), and says the attribute
+    "can have multiple attribute values": it is not SINGLE VALUE, so every value is returned, in
+    the order stored. A second Attribute of the type, an empty value set, a value outside the six
+    string alternatives, trailing octets and a value outside the bound are refused.
+    """
+    return _string_values(
+        request,
+        ID_PKCS9_UNSTRUCTURED_NAME,
+        "unstructuredName",
+        "csr-unstructured-name",
+        _PKCS9_STRING_TAGS,
+        "PKCS9String {pkcs-9-ub-unstructuredName}",
+    )
+
+
+def unstructured_address(request: CertificationRequest) -> tuple[str, ...]:
+    """The ``unstructuredAddress`` strings, or ``()`` when the request does not carry the attribute.
+
+    RFC 2985 §5.2.3 gives the syntax ``DirectoryString {pkcs-9-ub-unstructuredAddress}`` (1 to 255
+    characters, Appendix A) and says the attribute "can have multiple attribute values", so every
+    value is returned. The refusals are those of `unstructured_name`, except that IA5String is not
+    an alternative here.
+    """
+    return _string_values(
+        request,
+        ID_PKCS9_UNSTRUCTURED_ADDRESS,
+        "unstructuredAddress",
+        "csr-unstructured-address",
+        _DIRECTORY_STRING_TAGS,
+        "DirectoryString {pkcs-9-ub-unstructuredAddress}",
+    )
+
+
+def _string_values(
+    request: CertificationRequest,
+    oid: tuple[int, ...],
+    label: str,
+    rule: str,
+    tags: frozenset[int],
+    syntax: str,
+) -> tuple[str, ...]:
+    found = [attribute for attribute in request.attributes if attribute.oid == oid]
+    if not found:
+        return ()
+    if len(found) > 1:
+        # The RFC lets one attribute carry many values; it defines no merge of two entries.
+        raise CertificateError(f"{label} appears twice; its values belong in one SET", rule=rule)
+    if not found[0].values:
+        raise CertificateError(f"{label} values are a SET and this one is empty", rule=rule)
+    return tuple(
+        _string_value(value, label, rule, tags, _UNSTRUCTURED_UB, syntax)
+        for value in found[0].values
+    )
+
+
+def _string_value(
+    value: bytes, label: str, rule: str, tags: frozenset[int], bound: int, syntax: str
+) -> str:
+    node, end = decode(value, der=True)
     if (
-        end != len(values[0])
+        end != len(value)
         or node.tag.tag_class is not TagClass.universal
-        or node.tag.number not in _DIRECTORY_STRING_TAGS
+        or node.tag.number not in tags
     ):
-        raise CertificateError(
-            f"challengePassword is a DirectoryString, found tag {node.tag!r}",
-            rule="csr-challenge-password",
-        )
+        raise CertificateError(f"{label} is a {syntax}, found tag {node.tag!r}", rule=rule)
     try:
         _kind, text = _directory_string(node)
     except CertificateError as exc:
+        raise CertificateError(f"{label} is a {syntax}: {exc}", rule=rule) from exc
+    if not 1 <= len(text) <= bound:
         raise CertificateError(
-            f"challengePassword is a DirectoryString: {exc}",
-            rule="csr-challenge-password",
-        ) from exc
-    if not 1 <= len(text) <= _CHALLENGE_PASSWORD_UB:
-        raise CertificateError(
-            "challengePassword is DirectoryString {pkcs-9-ub-challengePassword} "
-            f"(SIZE (1..{_CHALLENGE_PASSWORD_UB})), found {len(text)} character(s)",
-            rule="csr-challenge-password",
+            f"{label} is {syntax} (SIZE (1..{bound})), found {len(text)} character(s)", rule=rule
         )
     return text
