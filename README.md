@@ -4,10 +4,18 @@ ASN.1 BER and DER codec in pure Python, with one property that the available opt
 have: **every decoded node keeps the exact octets it was parsed from**, so a signature can be
 verified over the bytes it was actually made over.
 
-Status: **implemented and tested, not published.** The suite is green (it was 1153 tests on
-2026-11-14; the number moves, so count it with `python -m pytest -q --co | tail -1`), and the
-conformance corpus in `VECTORS.md` is the exit test, not every row of which passes yet. Nothing
-here is published and no version is assigned, so make no release claim for it.
+Status: **implemented and tested, not published.** The suite is green (2028 tests on 2026-11-21,
+with and without `python -O`; the number moves, so count it with `python -m pytest -q --co | tail -1`),
+and the conformance corpus in `VECTORS.md` is the exit test, not every row of which passes yet. Nothing
+here is published and no version is assigned, so make no release claim for it. `CHANGELOG.md`
+records what changed and what a consumer can trip over.
+
+The package is these modules: the codec (`tag`, `length`, `node`, `der`, `oid`, `time`, `errors`);
+the X.509 layer (`x509`, `cert`, `crl`, `csr`, `name`, `stringprep`); `extensions` (typed extension
+decoders), `keys` (SubjectPublicKeyInfo and the key inside it), `resources` (RFC 3779), `pem`
+(RFC 7468 armour, which only unwraps the container); and the `build` package for DER output. The
+top level exports 95 names (`asn1core.__all__`, including `parse_csr`) and `asn1core.build` exports 144;
+`keys` (31 names), `extensions` (68), `resources` (12) and `pem` (6) are imported by module.
 
 ## Why this exists
 
@@ -115,6 +123,39 @@ that either reading of §2.4 would refuse.
 Unknown tags survive decode-encode verbatim. Certificate extensions are the whole reason
 this library is needed, and a codec that drops what it does not recognise defeats the point.
 
+## Reading more
+
+What is exported, with the behaviour a caller should know. Each example is run before it is written
+here; `CHANGELOG.md` lists the refusals that are easy to trip over.
+
+```python
+from asn1core import (BerRestrictions, DecodeError, RestrictionViolation, content_offset, decode,
+                      offset_of, parse_certificate)
+from asn1core.keys import key_material
+
+cert = parse_certificate(cert_der)                    # CertificateError on a duplicated extension
+cert.duplicate_extensions                             # () here; the OIDs, under lenient_values=True
+key_material(cert.subject_public_key_info)            # RsaKeyMaterial(modulus=..., exponent=...)
+
+decode(bytes.fromhex("1f0205"))                       # DecodeError: tag 2 spelled with continuation octets
+decode(bytes.fromhex("30800201010000"))               # BER reads the indefinite length
+decode(bytes.fromhex("30800201010000"),
+       restrictions=BerRestrictions(definite_only=True))  # RestrictionViolation, rule "indefinite-length"
+
+root, _ = decode(bytes.fromhex("3006020101020102"))
+offset_of(root, (1,)), content_offset(root.children[1])   # (5, 2): where the node sits in the input
+```
+
+`key_material` gives an EC point as fixed-width `x` and `y`, an RSA key as modulus and exponent, and the
+raw octets for anything else; it does not check that a point lies on its curve. `parse_csr` reads a
+PKCS#10 request, with `requested_extensions` and `challenge_password`. `asn1core.extensions` decodes
+the RFC 5280 extensions to typed values (`decode_extension`), plus the TN Authorization List of
+RFC 8226 and the two Certificate Transparency extensions of RFC 6962 (`parse_sct_list`,
+`parse_ct_poison`); `tbs_without_extension` removes one extension from a TBS, as CT needs.
+`asn1core.resources` reads RFC 3779 IPAddrBlocks and ASIdentifiers as canonical integer ranges.
+`decode(..., lenient_values=True)` and `parse_certificate(..., lenient_values=True)` keep a value that
+breaks a string alphabet, record it as a `Defect` on the node, and still enforce DER spelling.
+
 ## Building DER
 
 `asn1core.build` is the encoder half, and it **only constructs DER-valid output**: minimal lengths, SET OF
@@ -136,7 +177,9 @@ der = build.certificate(tbs, alg, my_signer(tbs))   # the caller signs; nothing 
 (the default) enforces the profile's MUSTs decidable from the arguments; `profile="der"` leaves only the
 encoding rules, for building the document a validator should refuse. Name forms follow RFC 9549 and
 RFC 9598 (IDNs as A-labels, `SmtpUTF8Mailbox`), and RFC 9925 unsigned certificates and RFC 9608
-`noRevAvail` are supported. `ROADMAP.md` rows `dk.build`, `dk.csr`, `dk.critical-default`,
+`noRevAvail` are supported. Also built: RFC 3779 resource extensions, `subject_directory_attributes`,
+`dsa_public_key`, X.400 and EDI names, and `tbs_certificate_from` (rebuilds a parsed certificate's TBS,
+with keyword overrides). `ROADMAP.md` rows `dk.build`, `dk.csr`, `dk.critical-default`,
 `dk.unsigned-cert` and `dk.name-9549` carry the evidence.
 
 ## Where the code came from
@@ -159,11 +202,11 @@ end-to-end X.509 fixtures in `VECTORS.md` are done. What is not:
   ones are read as Latin-1. The type §44 defines as unrestricted carries its own abstract- and
   transfer-syntax identification, so no codec follows from the tag and an attribute value using it
   is refused by name rather than guessed at.
-- **NumericString's alphabet is known but unenforced.** X.680 §41.2 Table 9 lists it as digits
-  0-9 and SPACE, so the check is citable (see `dk.numeric-charset` in `VECTORS.md`). It stays
-  unenforced because nothing validates it: zero NumericStrings in 75 shipped certificates, against
-  520 PrintableStrings that did justify enforcing their alphabet.
-  the unrecognised critical ones; interpreting them and applying RFC 5280 §6 is `pkix`'s job.
+- **RFC 5280 §6 path validation, and deciding what an unrecognised critical extension means.**
+  `Certificate.unrecognised_critical` lists them; interpreting them is `pkix`'s job. (Since 2026-11-14
+  the NumericString, IA5String and VisibleString alphabets are enforced under strict DER, like
+  PrintableString's; an earlier version of this list said NumericString was not.)
+- Point-on-curve checks for EC keys, which belong to `sigwire`.
 - The value types beyond what the corpus needs, and any form of general-purpose schema or `.asn`
   compilation.
 
