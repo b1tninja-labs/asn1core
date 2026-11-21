@@ -23,6 +23,8 @@ from .csr import (
     challenge_password,
     parse_csr,
     requested_extensions,
+    unstructured_address,
+    unstructured_name,
 )
 from .der import (
     PRINTABLE_ALPHABET,
@@ -203,6 +205,8 @@ __all__ = [
     "tbs_certificate",
     "tbs_without_extension",
     "time_tag_for",
+    "unstructured_address",
+    "unstructured_name",
     "validate_der",
     "validity",
     "validity_encoding_issue",
