@@ -48,6 +48,7 @@ from .primitives import (
     integer,
     numeric_string,
     object_identifier,
+    octet_string,
     printable_string,
     raw,
     sequence,
@@ -62,6 +63,7 @@ __all__ = [
     "common_name_attribute",
     "directory_name",
     "dns_name",
+    "e163_address_attribute",
     "edi_party_name",
     "edi_party_name_general",
     "extension_attribute",
@@ -70,11 +72,21 @@ __all__ = [
     "ip_constraint",
     "or_address",
     "other_name",
+    "pds_name_attribute",
     "pds_parameter_attribute",
+    "physical_delivery_country_name_attribute",
+    "postal_code_attribute",
+    "presentation_address_attribute",
     "registered_id",
     "rfc822_name",
     "smtp_utf8_mailbox",
+    "teletex_common_name_attribute",
+    "teletex_domain_defined_attributes",
+    "teletex_organization_name_attribute",
+    "teletex_organizational_unit_names_attribute",
+    "teletex_personal_name_attribute",
     "terminal_type_attribute",
+    "unformatted_postal_address_attribute",
     "uri",
     "x400_address",
 ]
@@ -595,6 +607,183 @@ def pds_parameter_attribute(
     if teletex is not None:
         parts.append(_teletex(teletex, "PDSParameter teletex-string", 1, 30))
     return extension_attribute(number, set_by_tag(*parts))
+
+
+def pds_name_attribute(text: str) -> bytes:
+    """Extension attribute 7: ``PDSName ::= PrintableString (SIZE (1..ub-pds-name-length))``."""
+    return extension_attribute(7, _printable(text, "PDSName", 1, 16))
+
+
+def physical_delivery_country_name_attribute(value: OrString) -> bytes:
+    """Extension attribute 8: ``PhysicalDeliveryCountryName``, the untagged CountryName CHOICE.
+
+    Numeric is ``NumericString (SIZE (3))``; printable is ``PrintableString (SIZE (2))``. A bare
+    string is numeric when it is all digits. The value is the chosen string itself: this CHOICE
+    carries no tag of its own.
+    """
+    if isinstance(value, tuple):
+        kind, text = value
+        if kind not in ("numeric", "printable"):
+            raise ValueError(
+                "PhysicalDeliveryCountryName: the alternative is 'numeric' or 'printable', "
+                f"not {kind!r}"
+            )
+    elif isinstance(value, str):
+        kind, text = ("numeric" if value.isdigit() else "printable"), value
+    else:
+        raise TypeError(
+            "PhysicalDeliveryCountryName is a str or a ('numeric'|'printable', str) pair, "
+            f"got {type(value).__name__}"
+        )
+    if kind == "numeric":
+        encoded = _numeric(text, "PhysicalDeliveryCountryName", 3, 3)
+    else:
+        encoded = _printable(text, "PhysicalDeliveryCountryName", 2, 2)
+    return extension_attribute(8, encoded)
+
+
+def postal_code_attribute(value: OrString) -> bytes:
+    """Extension attribute 9: ``PostalCode``, NumericString or PrintableString of 1..16 characters."""
+    return extension_attribute(9, _or_choice(value, "PostalCode", 1, 16))
+
+
+def unformatted_postal_address_attribute(
+    *,
+    printable_lines: Sequence[str] | None = None,
+    teletex: str | None = None,
+) -> bytes:
+    """Extension attribute 16: ``UnformattedPostalAddress``, a SET of the two optional strings.
+
+    ``printable-address`` is a SEQUENCE of 1..6 PrintableString values, each 1..30 characters.
+    ``teletex-string`` is a TeletexString of 1..180 characters. Both are OPTIONAL, and the module
+    states no further constraint, so neither present is an empty SET. (The "at least one value is
+    required" comment in Appendix A.1 is on ``Attribute``, not on this type.) The SET is ordered by
+    tag (X.690 10.3): the SEQUENCE, then the TeletexString.
+    """
+    parts: list[bytes] = []
+    if printable_lines is not None:
+        if isinstance(printable_lines, str):
+            raise TypeError("printable-address is a sequence of lines, not one string")
+        if not 1 <= len(printable_lines) <= 6:
+            raise BuildError(
+                f"printable-address is SIZE (1..6), found {len(printable_lines)}",
+                rule="ub-size",
+            )
+        lines = [
+            _printable(line, "UnformattedPostalAddress printable-address", 1, 30)
+            for line in printable_lines
+        ]
+        parts.append(sequence(*lines))
+    if teletex is not None:
+        parts.append(_teletex(teletex, "UnformattedPostalAddress teletex-string", 1, 180))
+    return extension_attribute(16, set_by_tag(*parts))
+
+
+def e163_address_attribute(number: str, sub_address: str | None = None) -> bytes:
+    """Extension attribute 22, the ``e163-4-address`` SEQUENCE alternative.
+
+    ``number`` is ``[0] IMPLICIT NumericString`` of 1..15 characters. ``sub_address``, when given,
+    is ``[1] IMPLICIT NumericString`` of 1..40 characters.
+    """
+    parts = [implicit(0, _numeric(number, "e163-4 number", 1, 15))]
+    if sub_address is not None:
+        parts.append(implicit(1, _numeric(sub_address, "e163-4 sub-address", 1, 40)))
+    return extension_attribute(22, sequence(*parts))
+
+
+def presentation_address_attribute(
+    *,
+    p_selector: bytes | None = None,
+    s_selector: bytes | None = None,
+    t_selector: bytes | None = None,
+    n_addresses: Sequence[bytes],
+) -> bytes:
+    """Extension attribute 22, the ``psap-address [0] IMPLICIT PresentationAddress`` alternative.
+
+    Selectors are ``[0]``, ``[1]`` and ``[2] EXPLICIT OCTET STRING``. ``nAddresses`` is ``[3]
+    EXPLICIT SET SIZE (1..MAX) OF OCTET STRING``, ordered by encoding (X.690 11.6). The ``[0]``
+    replaces the SEQUENCE tag: PresentationAddress is a SEQUENCE, so the IMPLICIT keyword stands
+    (X.680 31.2.7).
+    """
+    if isinstance(n_addresses, bytes | bytearray | memoryview) or not isinstance(
+        n_addresses, Sequence
+    ):
+        raise TypeError(
+            f"nAddresses is a sequence of octet strings, got {type(n_addresses).__name__}"
+        )
+    if len(n_addresses) < 1:
+        raise BuildError(
+            f"nAddresses is SIZE (1..MAX), found {len(n_addresses)}",
+            rule="ub-size",
+        )
+    selectors: list[bytes] = []
+    for number, value in ((0, p_selector), (1, s_selector), (2, t_selector)):
+        if value is not None:
+            selectors.append(explicit(number, octet_string(value)))
+    body = sequence(*selectors, explicit(3, set_of(*(octet_string(item) for item in n_addresses))))
+    return extension_attribute(22, implicit(0, body))
+
+
+def teletex_common_name_attribute(text: str) -> bytes:
+    """Extension attribute 2: ``TeletexCommonName ::= TeletexString (SIZE (1..64))``."""
+    return extension_attribute(2, _teletex(text, "TeletexCommonName", 1, 64))
+
+
+def teletex_organization_name_attribute(text: str) -> bytes:
+    """Extension attribute 3: ``TeletexOrganizationName ::= TeletexString (SIZE (1..64))``."""
+    return extension_attribute(3, _teletex(text, "TeletexOrganizationName", 1, 64))
+
+
+def teletex_personal_name_attribute(
+    *,
+    surname: str,
+    given_name: str | None = None,
+    initials: str | None = None,
+    generation_qualifier: str | None = None,
+) -> bytes:
+    """Extension attribute 4: ``TeletexPersonalName``, a SET of implicitly tagged TeletexStrings.
+
+    ``surname`` is mandatory (1..40 characters). ``given-name`` (1..16), ``initials`` (1..5) and
+    ``generation-qualifier`` (1..3) are OPTIONAL. This is not the PrintableString `PersonalName`
+    that `or_address` builds for the built-in attributes.
+    """
+    parts = [implicit(0, _teletex(surname, "TeletexPersonalName surname", 1, 40))]
+    for number, value, what, high in (
+        (1, given_name, "TeletexPersonalName given-name", 16),
+        (2, initials, "TeletexPersonalName initials", 5),
+        (3, generation_qualifier, "TeletexPersonalName generation-qualifier", 3),
+    ):
+        if value is not None:
+            parts.append(implicit(number, _teletex(value, what, 1, high)))
+    return extension_attribute(4, set_by_tag(*parts))
+
+
+def teletex_organizational_unit_names_attribute(units: Sequence[str]) -> bytes:
+    """Extension attribute 5: 1..4 ``TeletexOrganizationalUnitName``, each TeletexString of 1..32."""
+    if not 1 <= len(units) <= 4:
+        raise BuildError(
+            f"TeletexOrganizationalUnitNames is SIZE (1..4), found {len(units)}",
+            rule="ub-size",
+        )
+    names = [_teletex(unit, "TeletexOrganizationalUnitName", 1, 32) for unit in units]
+    return extension_attribute(5, sequence(*names))
+
+
+def teletex_domain_defined_attributes(pairs: Sequence[tuple[str, str]]) -> bytes:
+    """Extension attribute 6: 1..4 ``TeletexDomainDefinedAttribute`` (type 1..8, value 1..128)."""
+    if not 1 <= len(pairs) <= 4:
+        raise BuildError(
+            f"TeletexDomainDefinedAttributes is SIZE (1..4), found {len(pairs)}",
+            rule="ub-size",
+        )
+    encoded = [
+        sequence(
+            _teletex(kind, "TeletexDomainDefinedAttribute type", 1, 8),
+            _teletex(text, "TeletexDomainDefinedAttribute value", 1, 128),
+        )
+        for kind, text in pairs
+    ]
+    return extension_attribute(6, sequence(*encoded))
 
 
 def _sequence_node(encoded: bytes, what: str) -> tuple[bytes, Node]:

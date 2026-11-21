@@ -20,17 +20,29 @@ from __future__ import annotations
 import pytest
 
 from asn1core.build.general_names import (
+    e163_address_attribute,
     edi_party_name,
     edi_party_name_general,
     extension_attribute,
     or_address,
+    pds_name_attribute,
     pds_parameter_attribute,
+    physical_delivery_country_name_attribute,
+    postal_code_attribute,
+    presentation_address_attribute,
+    teletex_common_name_attribute,
+    teletex_domain_defined_attributes,
+    teletex_organization_name_attribute,
+    teletex_organizational_unit_names_attribute,
+    teletex_personal_name_attribute,
     terminal_type_attribute,
+    unformatted_postal_address_attribute,
     x400_address,
 )
 from asn1core.errors import BuildError
 from asn1core.extensions import (
     ChoiceString,
+    DomainDefinedAttribute,
     E163Address,
     EdiPartyName,
     ExtensionError,
@@ -38,6 +50,7 @@ from asn1core.extensions import (
     PdsParameter,
     PersonalName,
     PresentationAddress,
+    UnformattedPostalAddress,
     parse_general_names,
     parse_or_address,
 )
@@ -426,6 +439,247 @@ def test_the_builder_refuses_what_the_rfc_bounds(rule: str, call: object) -> Non
     with pytest.raises(BuildError) as raised:
         call()  # type: ignore[operator]
     assert raised.value.rule == rule
+
+
+def test_teletex_extension_attributes_round_trip_through_the_reader() -> None:
+    """Extension attributes 2-6 are the Teletex forms in RFC 5280 A.1, not the PrintableString ones."""
+    encoded = or_address(
+        extension_attributes=[
+            teletex_common_name_attribute("Café"),
+            teletex_organization_name_attribute("Org"),
+            teletex_personal_name_attribute(
+                surname="José",
+                given_name="Ana",
+                initials="A",
+                generation_qualifier="Jr",
+            ),
+            teletex_organizational_unit_names_attribute(["Sales", "EU"]),
+            teletex_domain_defined_attributes([("ab", "xyz"), ("cd", "uvw")]),
+        ]
+    )
+    parsed = read(x400_address(encoded)).value  # type: ignore[attr-defined]
+    assert isinstance(parsed, OrAddress)
+    assert parsed.extension_attributes is not None
+    assert len(parsed.extension_attributes) == 5
+    assert {item.type: item.value for item in parsed.extension_attributes} == {
+        2: "Café",
+        3: "Org",
+        4: PersonalName("José", "Ana", "A", "Jr", teletex=True),
+        5: ("Sales", "EU"),
+        6: (
+            DomainDefinedAttribute("ab", "xyz", teletex=True),
+            DomainDefinedAttribute("cd", "uvw", teletex=True),
+        ),
+    }
+    again = parse_or_address(decode(encoded, der=True)[0])
+    assert again.extension_attributes == parsed.extension_attributes
+    assert again.built_in_standard_attributes == parsed.built_in_standard_attributes
+    assert again.built_in_domain_defined_attributes == parsed.built_in_domain_defined_attributes
+
+    # Inclusive ends of the same SIZE constraints, and a surname-only TeletexPersonalName.
+    maximum = read(
+        x400_address(
+            or_address(
+                extension_attributes=[
+                    teletex_common_name_attribute("C" * 64),
+                    teletex_organization_name_attribute("O" * 64),
+                    teletex_personal_name_attribute(
+                        surname="S" * 40,
+                        given_name="G" * 16,
+                        initials="I" * 5,
+                        generation_qualifier="Q" * 3,
+                    ),
+                    teletex_organizational_unit_names_attribute(["U" * 32] * 4),
+                    teletex_domain_defined_attributes([("T" * 8, "V" * 128)] * 4),
+                ]
+            )
+        )
+    ).value  # type: ignore[attr-defined]
+    assert {item.type: item.value for item in maximum.extension_attributes} == {
+        2: "C" * 64,
+        3: "O" * 64,
+        4: PersonalName("S" * 40, "G" * 16, "I" * 5, "Q" * 3, teletex=True),
+        5: ("U" * 32,) * 4,
+        6: (DomainDefinedAttribute("T" * 8, "V" * 128, teletex=True),) * 4,
+    }
+    surname_only = parse_or_address(
+        decode(
+            or_address(extension_attributes=[teletex_personal_name_attribute(surname="S")]),
+            der=True,
+        )[0]
+    )
+    assert surname_only.extension_attributes is not None
+    assert surname_only.extension_attributes[0].value == PersonalName("S", teletex=True)
+
+
+@pytest.mark.parametrize(
+    ("rule", "call"),
+    [
+        ("ub-size", lambda: teletex_common_name_attribute("")),
+        ("ub-size", lambda: teletex_common_name_attribute("C" * 65)),
+        ("ub-size", lambda: teletex_organization_name_attribute("")),
+        ("ub-size", lambda: teletex_organization_name_attribute("O" * 65)),
+        ("ub-size", lambda: teletex_personal_name_attribute(surname="")),
+        ("ub-size", lambda: teletex_personal_name_attribute(surname="", given_name="Ana")),
+        ("ub-size", lambda: teletex_personal_name_attribute(surname="S" * 41)),
+        ("ub-size", lambda: teletex_personal_name_attribute(surname="S", given_name="")),
+        ("ub-size", lambda: teletex_personal_name_attribute(surname="S", given_name="G" * 17)),
+        ("ub-size", lambda: teletex_personal_name_attribute(surname="S", initials="")),
+        ("ub-size", lambda: teletex_personal_name_attribute(surname="S", initials="I" * 6)),
+        ("ub-size", lambda: teletex_personal_name_attribute(surname="S", generation_qualifier="")),
+        (
+            "ub-size",
+            lambda: teletex_personal_name_attribute(surname="S", generation_qualifier="Q" * 4),
+        ),
+        ("ub-size", lambda: teletex_organizational_unit_names_attribute(())),
+        ("ub-size", lambda: teletex_organizational_unit_names_attribute(["U"] * 5)),
+        ("ub-size", lambda: teletex_organizational_unit_names_attribute([""])),
+        ("ub-size", lambda: teletex_organizational_unit_names_attribute(["U" * 33])),
+        ("ub-size", lambda: teletex_domain_defined_attributes(())),
+        ("ub-size", lambda: teletex_domain_defined_attributes([("t", "v")] * 5)),
+        ("ub-size", lambda: teletex_domain_defined_attributes([("", "v")])),
+        ("ub-size", lambda: teletex_domain_defined_attributes([("123456789", "v")])),
+        ("ub-size", lambda: teletex_domain_defined_attributes([("t", "")])),
+        ("ub-size", lambda: teletex_domain_defined_attributes([("t", "v" * 129)])),
+        ("string-encoding", lambda: teletex_common_name_attribute("€")),
+    ],
+)
+def test_teletex_extension_attributes_refuse_the_rfc_bounds(rule: str, call: object) -> None:
+    with pytest.raises(BuildError) as raised:
+        call()  # type: ignore[operator]
+    assert raised.value.rule == rule
+
+
+def _extension_attribute(number: int, value: bytes) -> bytes:
+    return seq(t(0x80, bytes([number])), t(0xA1, value))
+
+
+def test_postal_and_network_extension_attributes_round_trip() -> None:
+    """Types 7, 8, 9, 16 and 22: the value is the type the module names, not a PDSParameter."""
+    psap = t(
+        0xA0,
+        t(0xA0, t(0x04, b"\x01")),
+        t(0xA3, t(0x31, t(0x04, b"\x03"), t(0x04, b"\x01\x02"))),
+    )
+    presentation = presentation_address_attribute(
+        p_selector=b"\x01", n_addresses=(b"\x03", b"\x01\x02")
+    )
+    # Same bytes as test_psap_address_is_read, including SET OF order (shorter encoding first).
+    assert presentation == _extension_attribute(22, psap)
+    assert (
+        presentation_address_attribute(p_selector=b"\x01", n_addresses=(b"\x01\x02", b"\x03"))
+        == presentation
+    )
+    e163 = e163_address_attribute("123", "45")
+    assert e163 == _extension_attribute(22, seq(t(0x80, b"123"), t(0x81, b"45")))
+    assert pds_name_attribute("PDS") == _extension_attribute(7, pr("PDS"))
+    assert physical_delivery_country_name_attribute("DE") == _extension_attribute(8, pr("DE"))
+    assert physical_delivery_country_name_attribute("840") == _extension_attribute(8, nu("840"))
+    assert postal_code_attribute("12345") == _extension_attribute(9, nu("12345"))
+    assert unformatted_postal_address_attribute(
+        printable_lines=("l1", "l2"), teletex="tx"
+    ) == _extension_attribute(16, t(0x31, seq(pr("l1"), pr("l2")), t(0x14, b"tx")))
+    # Both components are OPTIONAL. The empty SET is the encoding of neither.
+    empty_unformatted = unformatted_postal_address_attribute()
+    assert empty_unformatted == _extension_attribute(16, t(0x31))
+    empty_parsed = parse_or_address(
+        decode(or_address(extension_attributes=[empty_unformatted]), der=True)[0]
+    )
+    assert empty_parsed.extension_attributes is not None
+    assert empty_parsed.extension_attributes[0].value == UnformattedPostalAddress(None, None)
+
+    numeric = or_address(
+        extension_attributes=[
+            pds_name_attribute("PDS"),
+            physical_delivery_country_name_attribute("840"),
+            postal_code_attribute("12345"),
+            unformatted_postal_address_attribute(printable_lines=("l1", "l2"), teletex="tx"),
+            e163,
+            presentation,
+        ]
+    )
+    alpha = or_address(
+        extension_attributes=[
+            physical_delivery_country_name_attribute("DE"),
+            postal_code_attribute(("printable", "SW1A 1AA")),
+            e163_address_attribute("123"),
+            presentation_address_attribute(
+                p_selector=b"\x01",
+                s_selector=b"\x02",
+                t_selector=b"\x03",
+                n_addresses=(b"\x04",),
+            ),
+        ]
+    )
+    for encoded in (numeric, alpha):
+        via_name = read(x400_address(encoded)).value  # type: ignore[attr-defined]
+        via_or = parse_or_address(decode(encoded, der=True)[0])
+        assert isinstance(via_name, OrAddress)
+        assert via_or.extension_attributes == via_name.extension_attributes
+        assert via_or.built_in_standard_attributes == via_name.built_in_standard_attributes
+
+    numeric_parsed = parse_or_address(decode(numeric, der=True)[0])
+    assert numeric_parsed.extension_attributes is not None
+    by_type: dict[int, list[object]] = {}
+    for item in numeric_parsed.extension_attributes:
+        by_type.setdefault(item.type, []).append(item.value)
+    assert by_type[7] == ["PDS"]
+    assert not isinstance(by_type[7][0], PdsParameter)
+    assert isinstance(by_type[8][0], ChoiceString)
+    assert by_type[8] == [ChoiceString("numeric", "840")]
+    assert isinstance(by_type[9][0], ChoiceString)
+    assert by_type[9] == [ChoiceString("numeric", "12345")]
+    assert by_type[16] == [UnformattedPostalAddress(("l1", "l2"), "tx")]
+    assert isinstance(by_type[16][0], UnformattedPostalAddress)
+    assert set(map(type, by_type[22])) == {E163Address, PresentationAddress}
+    assert E163Address("123", "45") in by_type[22]
+    assert PresentationAddress(b"\x01", None, None, (b"\x03", b"\x01\x02")) in by_type[22]
+
+    alpha_parsed = parse_or_address(decode(alpha, der=True)[0])
+    assert alpha_parsed.extension_attributes is not None
+    alpha_by_type = {
+        item.type: item.value for item in alpha_parsed.extension_attributes if item.type != 22
+    }
+    assert isinstance(alpha_by_type[8], ChoiceString)
+    assert alpha_by_type[8] == ChoiceString("printable", "DE")
+    assert isinstance(alpha_by_type[9], ChoiceString)
+    assert alpha_by_type[9] == ChoiceString("printable", "SW1A 1AA")
+    network = [item.value for item in alpha_parsed.extension_attributes if item.type == 22]
+    assert E163Address("123", None) in network
+    assert PresentationAddress(b"\x01", b"\x02", b"\x03", (b"\x04",)) in network
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda: postal_code_attribute(""),
+        lambda: postal_code_attribute("1" * 17),
+        lambda: postal_code_attribute(("numeric", "")),
+        lambda: postal_code_attribute(("numeric", "1" * 17)),
+        lambda: postal_code_attribute(("printable", "")),
+        lambda: postal_code_attribute(("printable", "A" * 17)),
+        lambda: physical_delivery_country_name_attribute("84"),
+        lambda: physical_delivery_country_name_attribute("8400"),
+        lambda: physical_delivery_country_name_attribute(("numeric", "12")),
+        lambda: physical_delivery_country_name_attribute("D"),
+        lambda: physical_delivery_country_name_attribute("USA"),
+        lambda: physical_delivery_country_name_attribute(("printable", "DEU")),
+        lambda: unformatted_postal_address_attribute(printable_lines=("x",) * 7),
+        lambda: unformatted_postal_address_attribute(printable_lines=("",)),
+        lambda: unformatted_postal_address_attribute(printable_lines=("p" * 31,)),
+        lambda: unformatted_postal_address_attribute(teletex=""),
+        lambda: unformatted_postal_address_attribute(teletex="t" * 181),
+        lambda: e163_address_attribute(""),
+        lambda: e163_address_attribute("1" * 16),
+        lambda: e163_address_attribute("1", ""),
+        lambda: e163_address_attribute("1", "1" * 41),
+        lambda: presentation_address_attribute(n_addresses=()),
+    ],
+)
+def test_postal_and_network_extension_attributes_refuse_the_rfc_bounds(call: object) -> None:
+    with pytest.raises(BuildError) as raised:
+        call()  # type: ignore[operator]
+    assert raised.value.rule == "ub-size"
 
 
 def test_the_builder_sorts_extension_attributes_into_der_order() -> None:
