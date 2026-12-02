@@ -69,7 +69,7 @@ def test_these_are_self_signed_so_issuer_and_subject_match(
 
 
 def test_the_multi_valued_rdn_is_a_set_of_attributes_not_one_attribute_per_rdn() -> None:
-    """The case the trust store never exercises, so the fixture exists.
+    """dn-multi-valued-rdn: the case the trust store never exercises, so the fixture exists.
 
     An implementation that treats an RDN as "the attribute at index 0" silently drops the second
     attribute of a name, which turns `C=FR+O=Example` into `C=FR`: a different, shorter name that
@@ -100,7 +100,9 @@ def test_the_multi_valued_rdn_is_a_set_of_attributes_not_one_attribute_per_rdn()
 
 
 def test_every_string_type_the_profile_names_decodes_by_its_own_codec() -> None:
-    """UTF8String and PrintableString MUST be supported; BMP and Universal are optional but real.
+    """dn-teletex-ambiguity (tag 20, Caf E9 reads as Cafe with acute) among the string types.
+
+    UTF8String and PrintableString MUST be supported; BMP and Universal are optional but real.
 
     Each type's codec is fixed by the type, not guessed: BMPString is UTF-16BE and UniversalString
     UTF-32BE. TeletexString is the one that cannot be pinned - X.500 says T.61 and issuers have
@@ -130,7 +132,7 @@ def test_every_string_type_the_profile_names_decodes_by_its_own_codec() -> None:
 
 
 def test_tags_the_old_table_claimed_as_string_types_are_refused_by_number() -> None:
-    """Regression witness for the numbering defect, stated as the refusal it has to be.
+    """dn-attribute-tag-numbers: regression witness for the numbering defect, as a refusal.
 
     X.680 (02/2021) Table 1 assigns universal 13 to the Relative object identifier type and 14 to the TIME
     type. `name.py` used to call those two numericString and printableString, so an attribute value spelled
@@ -146,7 +148,7 @@ def test_tags_the_old_table_claimed_as_string_types_are_refused_by_number() -> N
 
 
 def test_a_string_type_this_codec_does_not_model_is_refused_by_name() -> None:
-    """An unmodelled character string type must not be read through a guessed codec.
+    """unrestricted-string-value: an unmodelled string type is not read via a guessed codec.
 
     X.680 Table 1 bounds the character string types at 18-22 and 25-30, and §41 Table 8 numbers every member
     of those bands except one. That remainder is the type §44 defines as *unrestricted*: its value carries
@@ -193,7 +195,7 @@ def test_encoding_order_is_root_first_and_the_string_form_reverses_it() -> None:
 def test_insignificant_space_handling_is_the_rule_the_rfc_states_not_the_intuitive_one(
     stored: str, prepared: str
 ) -> None:
-    """§2.6.1 adds a leading and trailing SPACE instead of trimming them.
+    """dn-insignificant-space: §2.6.1 adds a leading and trailing SPACE, not a trim.
 
     It reads like a bug and is not one: putting exactly one space at each end and collapsing every
     inner run to two is what makes `"Paris"`, `" paris "` and `"  PARIS  "` compare equal while
@@ -219,7 +221,7 @@ ORG = (2, 5, 4, 10)
 
 
 def test_equality_follows_the_matching_rules_in_order() -> None:
-    """Same types, prepared values, same RDN count, same order; attributes may pair any which way."""
+    """dn-order-significant: same types, values, RDN count and order; attributes pair freely."""
     left = _dn(_rdn((C, "US")), _rdn((ORG, "Example Corp.")))
     assert names_equal(left, _dn(_rdn((C, " us ")), _rdn((ORG, "example corp."))))
     assert not names_equal(left, _dn(_rdn((ORG, "Example Corp.")), _rdn((C, "US"))))  # order
@@ -253,7 +255,7 @@ def test_escaping_follows_rfc_4514_which_characters_are_special_where(
 
 
 def test_name_equality_ignores_the_encoding_and_the_bytes() -> None:
-    """`==` on a Name means §7.1 match: neither the string type nor the stored bytes decide it.
+    """dn-encoding-not-identity: `==` on a Name is the §7.1 match, not type or bytes.
 
     The same name legitimately appears as `C=US` in PrintableString in one document and `C=us` in
     UTF8String in another. A dataclass comparison - which would include `kind` and `raw` - calls

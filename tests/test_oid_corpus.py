@@ -66,7 +66,7 @@ def test_oid_decodes_back_to_the_same_arcs(text: str, hex_content: str) -> None:
 
 
 def test_the_two_encodings_of_2_100_are_not_equivalent() -> None:
-    """The snmpy vector, demonstrated rather than asserted.
+    """oid-encoder-divergence: the snmpy vector, demonstrated rather than asserted.
 
     `B4 03` is what snmpy's own suite expects for 2.100.3. Bit 8 of 0xB4 is set, so the first
     pair is one base-128 value continued into the next octet: (0x34 << 7) | 0x03 = 6659, which

@@ -82,7 +82,7 @@ def test_generalized_time_parses_to_the_instant_it_spells(
 
 @pytest.mark.parametrize("yy", range(100))
 def test_the_century_rule_is_exhaustive_not_sampled(yy: int) -> None:
-    """RFC 5280 §4.1.2.5.1, all hundred cases: `YY >= 50` means 19YY, anything else means 20YY.
+    """utc-century-rule, RFC 5280 §4.1.2.5.1, all hundred cases: `YY >= 50` means 19YY, anything else means 20YY.
 
     Sampling the boundary would leave the shape of the rule untested. There is no year that
     UTCTime expresses twice and no year in 1950-2049 it cannot express, which is what makes the
@@ -115,6 +115,7 @@ def test_the_century_rule_is_exhaustive_not_sampled(yy: int) -> None:
     ],
 )
 def test_utc_time_forms_the_profile_forbids_are_refused_by_name(content: bytes) -> None:
+    """time-invalid-calendar: 30 February and 31 April are among the refused forms."""
     with pytest.raises(DerViolation):
         check_utc_time(content)
 
@@ -139,7 +140,9 @@ def test_generalized_time_forms_the_profile_forbids_are_refused_by_name(content:
 
 
 def test_a_leap_second_is_refused_and_says_so_rather_than_becoming_the_next_minute() -> None:
-    """An honest gap, recorded rather than hidden.
+    """time-leap-second: `500101000060Z` is refused (X.680 47.3: ss is 00 to 59).
+
+    An honest gap, recorded rather than hidden.
 
     X.690 permits a seconds field of 60 in some time encodings, and RFC 5280 neither requires nor
     forbids it. `datetime` cannot hold 60, and rolling it into the next minute would report an
