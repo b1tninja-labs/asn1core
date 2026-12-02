@@ -29,7 +29,7 @@ are the actual DER restrictions, and an invented clause is worse than an unteste
 | Id | Bytes | Expected | Notes |
 |---|---|---|---|
 | `tag-u-12-seq` | `30 00` | universal 16, constructed, empty | the ordinary case; must round-trip |
-| `tag-u-01-int` | `02 01 00` | universal 1, INTEGER 0 | |
+| `tag-u-01-int` | `02 01 00` | universal 2, INTEGER 0 | **Corrected 2026-12-02:** this row said "universal 1". Octet `02` is tag number 2, and X.680 (02/2021) Table 1 gives UNIVERSAL 1 to Boolean and UNIVERSAL 2 to Integer. The id's "01" is the length octet. |
 | `tag-c-05` | `A5 00` | context 5, constructed | `0xA5` = class bits `10` (context), constructed bit `1`, number bits `00101` = 5 |
 | `tag-c-30` | `9E 00` | context 30, primitive, empty | `0x9E` = class bits `10` (context), constructed bit `0`, number bits `11110` = 30 - **the highest tag number encodable in one octet**, since `11111` means "continuation follows" |
 | `tag-c-31` | `9F 1F 01 00` | context 31, primitive, length 1 | **first two-octet tag**; a decoder that adds 31 instead of reading the continuation fails here |

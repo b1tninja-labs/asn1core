@@ -77,20 +77,7 @@ def test_every_vector_id_is_named_by_a_test_that_asserts_its_expectation() -> No
     ("case_id", "hex_string", "number", "tag_class", "constructed", "content"),
     [
         ("tag-u-12-seq", "3000", 16, TagClass.universal, True, b""),
-        pytest.param(
-            "tag-u-01-int",
-            "020100",
-            1,
-            TagClass.universal,
-            False,
-            b"\x00",
-            marks=pytest.mark.xfail(
-                strict=True,
-                reason="VECTORS.md says 'universal 1, INTEGER 0' but X.680 (02/2021) Table 1 "
-                "numbers Boolean 1 and Integer 2, and octet 02 is number 2: the row's own "
-                "bytes contradict its own words. Owner to correct the row.",
-            ),
-        ),
+        ("tag-u-01-int", "020100", 2, TagClass.universal, False, b"\x00"),
         ("tag-c-05", "a500", 5, TagClass.context, True, b""),
         ("tag-c-30", "9e00", 30, TagClass.context, False, b""),
         ("tag-p-1", "c10100", 1, TagClass.private, False, b"\x00"),
@@ -108,9 +95,9 @@ def test_single_octet_tag_rows_decode_as_whole_objects(
     """The class, constructed bit and number come out of the octet by X.690 8.1.2.2 masks.
 
     ``tag-u-12-seq`` says "universal 16": 0x30 is 00 1 10000, number 16, which matches (the
-    "12" in the id is a naming quirk). ``tag-u-01-int`` says "universal 1" but its own octet
-    0x02 is number 2, and X.680 Table 1 gives Integer 2: that param is xfail(strict) with
-    the row's recorded expectation, and the clause-based answer is asserted next.
+    "12" in the id is a naming quirk). ``tag-u-01-int`` used to say "universal 1", but its own
+    octet 0x02 is number 2 and X.680 Table 1 gives Integer 2 (Boolean is 1); the row was corrected
+    on 2026-12-02 and this case asserts the clause's answer.
     """
     raw = bytes.fromhex(hex_string)
     for der in (False, True):
