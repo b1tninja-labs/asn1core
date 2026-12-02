@@ -10,7 +10,8 @@ this one use it to decide whether to trust a certificate.
 
 Open a [GitHub security advisory](https://github.com/b1tninja/asn1core/security/advisories/new)
 rather than a public issue. Expected first response is a few days, not hours - this is a
-one-person pre-alpha project and saying otherwise would be a promise nobody intends to keep.
+one-person project, pre-alpha because nothing is published and no version is assigned, and saying
+otherwise would be a promise nobody intends to keep.
 
 ## Current state, stated plainly
 
@@ -19,8 +20,12 @@ one-person pre-alpha project and saying otherwise would be a promise nobody inte
   resource bugs do**: the reference implementation this design came from had two, both
   reproduced in `PLAN.md` - a length decoded from an untrusted buffer being trusted as a size,
   and an indefinite-length terminator found inside the data rather than at its end.
-- **Pre-alpha: do not deploy.** A parser that has not passed its own conformance corpus
-  (`VECTORS.md`) is not a security boundary, and nothing here claims to be one.
+- **Pre-alpha: do not deploy.** The code is implemented and its suite is green (2088 tests on
+  2026-12-02; `python -m pytest -q --co | tail -1` prints the current number), but nothing is
+  published and no version is assigned. `VECTORS.md` is the exit test and it is not met: measured
+  2026-12-02, 11 of its 61 case ids are named by no test (`ROADMAP.md` row `dk.vectors-coverage`).
+  A parser that has not passed its own conformance corpus is not a security boundary, and nothing
+  here claims to be one.
 
 ## Properties that are treated as security requirements
 

@@ -1,16 +1,21 @@
 """asn1core - an ASN.1 BER/DER codec that never loses the bytes it parsed.
 
-The public surface is deliberately small: parse, re-serialise canonically, and assert
-canonicality. Everything else in the package is internal detail.
+The core is small: parse, re-serialise canonically, and assert canonicality (`tag`, `length`,
+`node`, `der`, `oid`, `time`, `errors`). On top of it sit the X.509 layer (`x509`, `cert`, `crl`,
+`csr`, `name`, `stringprep`) and the modules imported
+by name rather than re-exported wholesale: `extensions`, `keys`, `resources`, `pem` and the
+`build` package, which writes DER. `__all__` lists what this top level exports.
 
     >>> from asn1core import decode, encode_der
     >>> node, end = decode(bytes.fromhex("3000"))
     >>> node.tag.number, node.constructed, end
     (16, True, 2)
 
-Status is pre-alpha and the exit test is VECTORS.md; where a test fails, the behaviour is
-missing rather than subtly wrong. See PLAN.md for what is inherited from snmpy's ber package
-and, more importantly, what is not.
+Status is pre-alpha: the code is implemented and its suite is green, but nothing is published
+and no version is assigned. The exit test is VECTORS.md and it is not yet met (ROADMAP.md row
+`dk.vectors-coverage` records which case ids no test names); run `python -m pytest -q` for the
+current state rather than trusting a figure here. See PLAN.md for what is inherited from snmpy's
+ber package and, more importantly, what is not.
 """
 
 from __future__ import annotations
