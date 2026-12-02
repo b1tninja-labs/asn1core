@@ -36,6 +36,9 @@ being a SHOULD no mandate is recorded. RFC 6487 4.8.10 and 4.8.11 make it MUST f
 certificate, and forbid the SAFI and the rdi member there; those are profile rules, which this
 layer lets a caller break (a test needs to) and the RPKI profile checks.
 
+The ``*_raw`` builders at the end of the module write the same ASN.1 *without* these rules, for
+negative tests only: RFC 3779 says a conforming CA MUST NOT produce what they can write.
+
 Not covered: AFIs other than 1 and 2 (their address width is unknown here, and the reader refuses
 them as well); attribute certificates (Appendix D); path validation (2.3, 3.3).
 """
@@ -44,6 +47,7 @@ from __future__ import annotations
 
 import ipaddress
 from collections.abc import Iterable
+from dataclasses import dataclass
 from typing import Final, Literal
 
 from ..errors import BuildError
@@ -58,10 +62,16 @@ from .primitives import bit_string, explicit, integer, null, octet_string, seque
 
 __all__ = [
     "INHERIT",
+    "RawIPFamily",
+    "RawRange",
     "as_identifiers",
+    "as_identifiers_raw",
     "as_identifiers_value",
+    "as_identifiers_value_raw",
     "ip_addr_blocks",
+    "ip_addr_blocks_raw",
     "ip_addr_blocks_value",
+    "ip_addr_blocks_value_raw",
     "ip_family",
 ]
 
@@ -100,16 +110,21 @@ def _combine(ranges: Iterable[Range], what: str) -> tuple[Range, ...]:
     return tuple(out)
 
 
+def _network(
+    item: str | ipaddress.IPv4Network | ipaddress.IPv6Network, afi: int, width: int
+) -> ipaddress.IPv4Network | ipaddress.IPv6Network:
+    try:
+        net = ipaddress.ip_network(item, strict=True)
+    except ValueError as exc:
+        raise BuildError(f"not a prefix: {exc}", rule="ip-prefix") from exc
+    if net.max_prefixlen != width:
+        raise BuildError(f"prefix {net} is not in address family {afi}", rule="ip-family-mismatch")
+    return net
+
+
 def _ip_item(item: IPItem, afi: int, width: int) -> Range:
     if isinstance(item, str | ipaddress.IPv4Network | ipaddress.IPv6Network):
-        try:
-            net = ipaddress.ip_network(item, strict=True)
-        except ValueError as exc:
-            raise BuildError(f"not a prefix: {exc}", rule="ip-prefix") from exc
-        if net.max_prefixlen != width:
-            raise BuildError(
-                f"prefix {net} is not in address family {afi}", rule="ip-family-mismatch"
-            )
+        net = _network(item, afi, width)
         return int(net.network_address), int(net.broadcast_address)
     if not isinstance(item, tuple) or len(item) != 2:
         raise TypeError("an address item is a CIDR string, a network object or a (low, high) tuple")
@@ -157,20 +172,25 @@ def _address_bits(value: int, bit_len: int, width: int) -> bytes:
     """The most-significant ``bit_len`` bits of ``value`` as a DER BIT STRING (2.1.1, 2.1.2)."""
     nbytes = (bit_len + 7) // 8
     unused = nbytes * 8 - bit_len
-    top = value >> (width - bit_len) if bit_len else 0
+    shift = width - bit_len  # negative only for a raw bit count above the width
+    top = value >> shift if shift >= 0 else value << -shift
     return bit_string((top << unused).to_bytes(nbytes, "big") if nbytes else b"", unused)
+
+
+def _stripped_lengths(low: int, high: int, width: int) -> tuple[int, int]:
+    """Bit counts of a range's min (trailing zeros stripped) and max (trailing ones stripped)."""
+    zeros = (low & -low).bit_length() - 1 if low else width
+    inverted = ~high & ((1 << width) - 1)
+    ones = (inverted & -inverted).bit_length() - 1 if inverted else width
+    return width - zeros, width - ones
 
 
 def _address_or_range(low: int, high: int, width: int) -> bytes:
     size = high - low + 1
     if size & (size - 1) == 0 and low % size == 0:  # exactly a prefix (2.2.3.7)
         return _address_bits(low, width - (size.bit_length() - 1), width)
-    zeros = (low & -low).bit_length() - 1 if low else width
-    inverted = ~high & ((1 << width) - 1)
-    ones = (inverted & -inverted).bit_length() - 1 if inverted else width
-    return sequence(
-        _address_bits(low, width - zeros, width), _address_bits(high, width - ones, width)
-    )
+    min_len, max_len = _stripped_lengths(low, high, width)
+    return sequence(_address_bits(low, min_len, width), _address_bits(high, max_len, width))
 
 
 def ip_addr_blocks_value(*families: IPAddressFamily) -> bytes:
@@ -239,9 +259,11 @@ def _as_choice(spec: Iterable[ASItem] | Literal["inherit"], what: str) -> bytes:
         raise BuildError(
             f"{what} with no numbers must be absent (RFC 3779 3.2.3.3)", rule="as-choice-empty"
         )
-    return sequence(
-        *(integer(lo) if lo == hi else sequence(integer(lo), integer(hi)) for lo, hi in ranges)
-    )
+    return sequence(*(integer(lo) if lo == hi else _as_range_der(lo, hi) for lo, hi in ranges))
+
+
+def _as_range_der(low: int, high: int) -> bytes:
+    return sequence(integer(low), integer(high))
 
 
 def as_identifiers_value(
@@ -273,3 +295,161 @@ def as_identifiers(
 ) -> ExtensionSpec:
     """The ``id-pe-autonomousSysIds`` extension (3.2.1): critical unless told otherwise (3.2.2)."""
     return _typed(_OID_AS, as_identifiers_value(asnum, rdi), critical, True)
+
+
+# -- non-canonical writers, for negative tests ----------------------------------------------------
+
+type RawIPItem = IPItem | RawRange
+type ASMember = tuple[Literal["asnum", "rdi"], Iterable[ASItem] | Literal["inherit"]]
+
+
+@dataclass(frozen=True, slots=True)
+class RawRange:
+    """An ``IPAddressRange`` written exactly as asked, even where it is a prefix (2.2.3.7).
+
+    ``min_bits`` and ``max_bits`` are the BIT STRING lengths of min and max. Left as ``None`` they
+    are the canonical stripped lengths (2.2.3.9); a larger count keeps trailing zero bits in the min
+    or trailing one bits in the max, which the reader reports as ``range-min-trailing-zero`` and
+    ``range-max-trailing-one``. A count that would drop a significant bit is refused, and one above
+    the family width (by up to 8) is written so the reader's width refusal can be tested.
+    """
+
+    low: int
+    high: int
+    min_bits: int | None = None
+    max_bits: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class RawIPFamily:
+    """One ``IPAddressFamily`` for `ip_addr_blocks_raw`, with nothing sorted or checked.
+
+    ``items`` is ``"inherit"`` or the items in the order to write them: a CIDR string or network is
+    written as the prefix BIT STRING it is; a ``(low, high)`` tuple or `RawRange` is always an
+    ``IPAddressRange``; an empty list writes an empty ``SEQUENCE OF`` (the ASN.1 allows it).
+    ``address_family`` replaces the 2 or 3 octets built from ``afi`` and ``safi`` (to write a
+    ``SIZE (2..3)`` violation); ``afi`` is still what sizes the addresses.
+    """
+
+    afi: int
+    items: Iterable[RawIPItem] | Literal["inherit"]
+    safi: int | None = None
+    address_family: bytes | None = None
+
+
+def _raw_bits(value: int, bits: int | None, floor: int, width: int, what: str) -> bytes:
+    count = floor if bits is None else _int(bits, f"{what} bits")
+    if not floor <= count <= width + 8:
+        raise BuildError(
+            f"{what} BIT STRING of {count} bits would drop a significant bit (needs at least "
+            f"{floor}) or is more than 8 bits past the width",
+            rule="ip-raw-bits",
+        )
+    return _address_bits(value, count, width)
+
+
+def _raw_ip_item(item: RawIPItem, afi: int, width: int) -> bytes:
+    if isinstance(item, str | ipaddress.IPv4Network | ipaddress.IPv6Network):
+        net = _network(item, afi, width)
+        return _address_bits(int(net.network_address), net.prefixlen, width)
+    if isinstance(item, tuple):
+        if len(item) != 2:
+            raise TypeError("an address item is a CIDR string, a network, a tuple or a RawRange")
+        item = RawRange(item[0], item[1])
+    if not isinstance(item, RawRange):
+        raise TypeError("an address item is a CIDR string, a network, a tuple or a RawRange")
+    low, high = _int(item.low, "range low"), _int(item.high, "range high")
+    if not (0 <= low < 1 << width and 0 <= high < 1 << width):
+        raise BuildError(
+            f"address range {low}-{high} is outside the {width}-bit address space",
+            rule="ip-address-width",
+        )
+    min_len, max_len = _stripped_lengths(low, high, width)
+    return sequence(
+        _raw_bits(low, item.min_bits, min_len, width, "min"),
+        _raw_bits(high, item.max_bits, max_len, width, "max"),
+    )
+
+
+def _raw_family(fam: RawIPFamily) -> bytes:
+    afi = _int(fam.afi, "afi")
+    if not 0 <= afi <= 0xFFFF:
+        raise BuildError(f"AFI {afi} is not two octets", rule="ip-afi")
+    if fam.safi is not None and not 0 <= _int(fam.safi, "safi") <= 255:
+        raise BuildError(f"SAFI {fam.safi} is not one octet (2.2.3.3)", rule="ip-safi")
+    key = fam.address_family
+    if key is None:
+        key = afi.to_bytes(2, "big") + (bytes([fam.safi]) if fam.safi is not None else b"")
+    if isinstance(fam.items, str):
+        if fam.items != INHERIT:
+            raise BuildError(f"a family's items are prefixes or {INHERIT!r}", rule="ip-prefix")
+        return sequence(octet_string(key), null())
+    if afi not in _WIDTH:
+        raise BuildError(f"AFI {afi} has no known address width, only inherit", rule="ip-afi")
+    width = _WIDTH[afi]
+    return sequence(octet_string(key), sequence(*(_raw_ip_item(i, afi, width) for i in fam.items)))
+
+
+def ip_addr_blocks_value_raw(*families: RawIPFamily) -> bytes:
+    """The DER of ``IPAddrBlocks`` with the caller's family and item order, nothing combined.
+
+    For negative tests; RFC 3779 says a conforming CA MUST NOT produce this. Duplicate families,
+    unsorted, overlapping and adjacent items, a prefix spelled as a range, a min with trailing zero
+    bits and a max with trailing one bits are written as given (2.2.3.3, 2.2.3.6, 2.2.3.7,
+    2.2.3.9), and so are an empty ``SEQUENCE OF``, no family at all, and the structural faults
+    `RawIPFamily` and `RawRange` allow. Every element is still valid DER. For canonical input
+    spelled the canonical way the bytes equal `ip_addr_blocks_value`'s.
+    """
+    return sequence(*(_raw_family(fam) for fam in families))
+
+
+def ip_addr_blocks_raw(*families: RawIPFamily, critical: bool | None = None) -> ExtensionSpec:
+    """The ``id-pe-ipAddrBlocks`` extension around `ip_addr_blocks_value_raw`.
+
+    For negative tests; RFC 3779 says a conforming CA MUST NOT produce this.
+    """
+    return _typed(_OID_IP, ip_addr_blocks_value_raw(*families), critical, True)
+
+
+def _raw_as_item(item: ASItem) -> bytes:
+    if isinstance(item, tuple):
+        if len(item) != 2:
+            raise TypeError("an AS range is a (min, max) tuple")
+        return _as_range_der(_int(item[0], "AS min"), _int(item[1], "AS max"))
+    return integer(_int(item, "AS number"))
+
+
+def _raw_as_choice(spec: Iterable[ASItem] | Literal["inherit"], what: str) -> bytes:
+    if isinstance(spec, str):
+        if spec != INHERIT:
+            raise BuildError(f"{what} is AS numbers or {INHERIT!r}", rule="as-choice")
+        return null()
+    return sequence(*(_raw_as_item(i) for i in spec))
+
+
+def as_identifiers_value_raw(*members: ASMember) -> bytes:
+    """The DER of ``ASIdentifiers`` with the members as given, nothing sorted or combined.
+
+    For negative tests; RFC 3779 says a conforming CA MUST NOT produce this. Each member is
+    ``("asnum" | "rdi", spec)`` with ``spec`` ``"inherit"`` or items: an ``int`` is written as an
+    ``id``, a ``(min, max)`` tuple always as an ``ASRange`` (even for one number), in the caller's
+    order, overlapping or adjacent items left unmerged (3.2.3.4), out-of-range numbers and ``min``
+    above ``max`` included. Members keep their order (rdi before asnum, 3.2.3.1) and may repeat; no
+    member at all and an empty ``SEQUENCE OF`` are written, as the ASN.1 allows both.
+    """
+    parts = []
+    for kind, spec in members:
+        if kind not in ("asnum", "rdi"):
+            raise BuildError(
+                f"an ASIdentifiers member is asnum or rdi, not {kind!r}", rule="as-member"
+            )
+        parts.append(explicit(0 if kind == "asnum" else 1, _raw_as_choice(spec, kind)))
+    return sequence(*parts)
+
+
+def as_identifiers_raw(*members: ASMember, critical: bool | None = None) -> ExtensionSpec:
+    """The ``id-pe-autonomousSysIds`` extension around `as_identifiers_value_raw`.
+
+    For negative tests; RFC 3779 says a conforming CA MUST NOT produce this.
+    """
+    return _typed(_OID_AS, as_identifiers_value_raw(*members), critical, True)
