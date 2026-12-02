@@ -20,7 +20,7 @@ otherwise would be a promise nobody intends to keep.
   resource bugs do**: the reference implementation this design came from had two, both
   reproduced in `PLAN.md` - a length decoded from an untrusted buffer being trusted as a size,
   and an indefinite-length terminator found inside the data rather than at its end.
-- **Pre-alpha: do not deploy.** The code is implemented and its suite is green (2088 tests on
+- **Pre-alpha: do not deploy.** The code is implemented and its suite is green (2109 tests on
   2026-12-02; `python -m pytest -q --co | tail -1` prints the current number), but nothing is
   published and no version is assigned. `VECTORS.md` is the exit test and it is not met: measured
   2026-12-02, 11 of its 61 case ids are named by no test (`ROADMAP.md` row `dk.vectors-coverage`).

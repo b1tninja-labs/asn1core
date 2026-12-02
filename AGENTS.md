@@ -1,7 +1,7 @@
 # Instructions for coding agents
 
 `asn1core` is an ASN.1 BER/DER codec with real code and a green suite, pre-alpha and unpublished (no
-version is assigned): 2088 tests and 92.42% coverage, measured 2026-12-02 and a snapshot that moves
+version is assigned): 2109 tests and 92.45% coverage, measured 2026-12-02 and a snapshot that moves
 (the commands below print the current figures), mypy strict, ruff clean.
 `VECTORS.md` is the conformance corpus: **the corpus is the exit test, and not every row in it
 passes yet.** Read the status section below before believing any claim in the README.
@@ -27,7 +27,7 @@ Everything here was run in this repository and passed. Use the module form: bare
 `mypy` are not on PATH in this environment.
 
 ```
-python -m pytest -q --cov        # 2088 passed (2026-12-02), coverage floor 85, measured 92.42% (2026-12-02)
+python -m pytest -q --cov        # 2109 passed (2026-12-02), coverage floor 85, measured 92.45% (2026-12-02)
 python -O -m pytest -q           # same suite, asserts stripped
 python -m ruff check .
 python -m ruff format --check .

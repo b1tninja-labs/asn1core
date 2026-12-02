@@ -4,7 +4,7 @@ ASN.1 BER and DER codec in pure Python, with one property that the available opt
 have: **every decoded node keeps the exact octets it was parsed from**, so a signature can be
 verified over the bytes it was actually made over.
 
-Status: **pre-alpha: implemented and tested, not published.** The suite is green (2088 tests on 2026-12-02,
+Status: **pre-alpha: implemented and tested, not published.** The suite is green (2109 tests on 2026-12-02,
 with and without `python -O`; the number moves, so count it with `python -m pytest -q --co | tail -1`),
 and the conformance corpus in `VECTORS.md` is the exit test, not every row of which passes yet. Nothing
 here is published and no version is assigned, so make no release claim for it. `CHANGELOG.md`

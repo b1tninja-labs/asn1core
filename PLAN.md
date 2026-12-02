@@ -5,7 +5,7 @@ without `python -O`, coverage 90%, 22 of 23 obligation rows `[x]` and 1 `[part]`
 On 2026-11-16, 2020 tests passed with and without `python -O`. Measured again on 2026-11-21: 2028
 tests pass with and without `python -O`, coverage 92.35%, and the 23 obligation rows in the table below
 are still 22 `[x]` and 1 `[part]` (`dk.corpus`); the work since then lives in the ROADMAP rows and
-`CHANGELOG.md`, not in this table. On 2026-12-02 the suite collected 2088 tests, all passing with and without `python -O`, at 92.42% coverage; count them with `python -m pytest -q --co | tail -1` rather than trusting a figure here. This began as
+`CHANGELOG.md`, not in this table. On 2026-12-02 the suite collected 2109 tests, all passing with and without `python -O`, at 92.45% coverage; count them with `python -m pytest -q --co | tail -1` rather than trusting a figure here. This began as
 the extraction plan for the ASN.1 codec that nine projects in `D:\code\PORTFOLIO.md` depend on
 and nothing else in the portfolio provides; the sections below keep that plan as the record of
 why the code is shaped the way it is.
