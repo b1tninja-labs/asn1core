@@ -4,7 +4,7 @@ ASN.1 BER and DER codec in pure Python, with one property that the available opt
 have: **every decoded node keeps the exact octets it was parsed from**, so a signature can be
 verified over the bytes it was actually made over.
 
-Status: **implemented and tested, not published.** The suite is green (2028 tests on 2026-11-21,
+Status: **pre-alpha: implemented and tested, not published.** The suite is green (2088 tests on 2026-12-02,
 with and without `python -O`; the number moves, so count it with `python -m pytest -q --co | tail -1`),
 and the conformance corpus in `VECTORS.md` is the exit test, not every row of which passes yet. Nothing
 here is published and no version is assigned, so make no release claim for it. `CHANGELOG.md`
@@ -13,9 +13,11 @@ records what changed and what a consumer can trip over.
 The package is these modules: the codec (`tag`, `length`, `node`, `der`, `oid`, `time`, `errors`);
 the X.509 layer (`x509`, `cert`, `crl`, `csr`, `name`, `stringprep`); `extensions` (typed extension
 decoders), `keys` (SubjectPublicKeyInfo and the key inside it), `resources` (RFC 3779), `pem`
-(RFC 7468 armour, which only unwraps the container); and the `build` package for DER output. The
-top level exports 95 names (`asn1core.__all__`, including `parse_csr`) and `asn1core.build` exports 144;
-`keys` (31 names), `extensions` (68), `resources` (12) and `pem` (6) are imported by module.
+(RFC 7468 armour, which only unwraps the container); and the `build` package for DER output.
+Measured on 2026-12-02 as `len(<module>.__all__)`, the
+top level exports 97 names (`asn1core.__all__`, including `parse_csr`) and `asn1core.build` exports 158;
+`keys` (31 names), `extensions` (68), `resources` (12) and `pem` (6) are imported by module. The
+surface keeps growing.
 
 ## Why this exists
 
@@ -37,6 +39,7 @@ Wave 1.
   canonical form is worse than an exception, because it lets one certificate occupy two
   rows in a database and turns a published count into a wrong number.
 
+<!-- test: runs against tests/fixtures/root-rsa.der, bound to raw and cert_der -->
 ```python
 from asn1core import decode, encode_der, validate_der
 
@@ -48,6 +51,7 @@ assert encode_der(node) == node.raw        # canonical input round-trips byte-fo
 
 The layer above the codec returns the same kind of answer - slices, not reconstructions:
 
+<!-- test: runs against tests/fixtures/root-rsa.der, bound to raw and cert_der -->
 ```python
 from asn1core import certificate_parts, spki_sha256
 

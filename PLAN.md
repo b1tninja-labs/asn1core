@@ -5,7 +5,7 @@ without `python -O`, coverage 90%, 22 of 23 obligation rows `[x]` and 1 `[part]`
 On 2026-11-16, 2020 tests passed with and without `python -O`. Measured again on 2026-11-21: 2028
 tests pass with and without `python -O`, coverage 92.35%, and the 23 obligation rows in the table below
 are still 22 `[x]` and 1 `[part]` (`dk.corpus`); the work since then lives in the ROADMAP rows and
-`CHANGELOG.md`, not in this table. This began as
+`CHANGELOG.md`, not in this table. On 2026-12-02 the suite collected 2088 tests, all passing with and without `python -O`, at 92.42% coverage; count them with `python -m pytest -q --co | tail -1` rather than trusting a figure here. This began as
 the extraction plan for the ASN.1 codec that nine projects in `D:\code\PORTFOLIO.md` depend on
 and nothing else in the portfolio provides; the sections below keep that plan as the record of
 why the code is shaped the way it is.
@@ -20,6 +20,8 @@ looks free because only the registry was consulted is a name nobody verified.
 
 ## Why this project exists
 
+*This section is the 2026-11-05 snapshot of the plan, kept as written; the consumers' current needs are in `ROADMAP.md` section 4.*
+
 An earlier draft of the portfolio attached this role to `asnkit`. That was wrong:
 `asnkit` is prefix-to-ASN lookup, a `pyasn` replacement, and shares nothing with ASN.1.
 The consequence is that `pkix`, `ctspy`, `revokekit`, `enrollkit`, `signeddata`,
@@ -27,6 +29,8 @@ The consequence is that `pkix`, `ctspy`, `revokekit`, `enrollkit`, `signeddata`,
 substrate that does not exist.
 
 ## Source, and what is owed
+
+*This section is the 2026-11-05 snapshot of the plan, kept as written; what has changed since is in `CHANGELOG.md` (Unreleased) and the `ROADMAP.md` rows.*
 
 `D:\code\snmpy` holds a 674-line, three-file, stdlib-only BER codec in a top-level `ber`
 package with zero reverse dependencies. MIT, `Copyright (c) 2026 snmpy Contributors`, no
@@ -47,6 +51,8 @@ encodings from `VECTORS.md` against the real module and prints expected-versus-o
 files of unrelated work, so nothing here touches it).
 
 ## Defects that must be fixed, not moved
+
+*This section is the 2026-11-05 snapshot of the plan, kept as written; the evidence that each is fixed is the named tests in `ROADMAP.md` section 1 and `tests/`.*
 
 Eight classes, each reproduced by execution, and all eight are fixed in this package. Both probes,
 `probe_ber.py` (rows 1-6) and `probe_oid_assert.py` (rows 7 and 8), were deleted in `sdk-forge@e39ac38`;
@@ -107,6 +113,8 @@ clean-room, and clear about what is inherited.
 
 ## The one property that cannot be inherited
 
+*This section is the 2026-11-05 snapshot of the plan, kept as written; the guard that keeps it is `test_original_bytes_survive_a_noncanonical_parse` in `tests/`, and the current state is in `ROADMAP.md` section 1.*
+
 The codec **discards the original TLV bytes**, requiring re-encoding to recover them. For
 a BER library serving SNMP that is a minor convenience loss. For certificate work it is
 disqualifying: RFC 5280 section 4.1.1.3 requires a CA signature to be verified over the
@@ -122,6 +130,8 @@ something DER.
 
 ## Specification spine
 
+*This section is the 2026-11-05 snapshot of the plan, kept as written; the current statuses and sections are in `docs/rfc-map.md`.*
+
 Statuses read from the RFC Editor on 2026-11-05.
 
 | Document | Status | Published | Note |
@@ -134,6 +144,8 @@ to look it up in the RFC library will not find BER there, and inventing an RFC n
 X.690 is the kind of error this portfolio has already made more than once.
 
 ## Obligations
+
+*This section is the 2026-11-05 snapshot of the plan, kept as written; the live status of every row is in `ROADMAP.md` sections 1 to 3.*
 
 `[x]` means a test with that exact name passes (re-run 2026-11-07); `[part]` means part of the row is
 proven and the cell names what is still missing. The `dk.` prefix is a
@@ -168,6 +180,8 @@ rot, and it carries no meaning.
 
 ## The anchor-identity freeze
 
+*This section is the 2026-11-05 snapshot of the plan, kept as written; the frozen fields are pinned by `tests/test_certdata_corpus.py`.*
+
 Two vendored roots in `tests/fixtures/certdata-fragment.txt` carry frozen identity fields: DER
 length, certificate SHA-256, SPKI SHA-256 and RFC 4514 subject. They are the substrate for the join
 key `trustatlas` waits on, so they have to be verified against a second implementation rather than
@@ -189,6 +203,8 @@ the finding.
 
 
 ## Non-goals
+
+*This section is the 2026-11-05 snapshot of the plan, kept as written; the current non-goals are in `ROADMAP.md` section 5.*
 
 - **No signature verification and no crypto.** Verification belongs to `pkix` and an
   optional extra; this is encoding, decoding and canonicalisation.
