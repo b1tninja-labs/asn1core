@@ -56,6 +56,7 @@ from .csr import (
     csr_attribute,
     extension_request,
 )
+from .ct import CT_POISON_OID, CT_SCT_LIST_OID, ct_poison, sct_list
 from .extensions import (
     ANY_POLICY,
     ID_AD_CA_ISSUERS,
@@ -179,17 +180,26 @@ from .primitives import (
 )
 from .resources import (
     INHERIT,
+    RawIPFamily,
+    RawRange,
     as_identifiers,
+    as_identifiers_raw,
     as_identifiers_value,
+    as_identifiers_value_raw,
     ip_addr_blocks,
+    ip_addr_blocks_raw,
     ip_addr_blocks_value,
+    ip_addr_blocks_value_raw,
     ip_family,
 )
 from .roundtrip import tbs_certificate_from
+from .tnauthlist import tn_auth_list, tn_one, tn_range, tn_spc
 
 __all__ = [
     "ANY_POLICY",
     "ATTRIBUTE_TYPES",
+    "CT_POISON_OID",
+    "CT_SCT_LIST_OID",
     "ID_AD_CA_ISSUERS",
     "ID_AD_CA_REPOSITORY",
     "ID_AD_OCSP",
@@ -212,10 +222,14 @@ __all__ = [
     "AttributeType",
     "ExtensionSpec",
     "Profile",
+    "RawIPFamily",
+    "RawRange",
     "access_description",
     "algorithm_identifier",
     "as_identifiers",
+    "as_identifiers_raw",
     "as_identifiers_value",
+    "as_identifiers_value_raw",
     "attribute",
     "authority_info_access",
     "authority_key_identifier",
@@ -234,6 +248,7 @@ __all__ = [
     "crl_distribution_points",
     "crl_number",
     "csr_attribute",
+    "ct_poison",
     "default",
     "delta_crl_indicator",
     "directory_name",
@@ -262,7 +277,9 @@ __all__ = [
     "integer",
     "invalidity_date",
     "ip_addr_blocks",
+    "ip_addr_blocks_raw",
     "ip_addr_blocks_value",
+    "ip_addr_blocks_value_raw",
     "ip_address",
     "ip_constraint",
     "ip_family",
@@ -302,6 +319,7 @@ __all__ = [
     "rsa_public_key",
     "rsassa_pss",
     "rsassa_pss_params",
+    "sct_list",
     "sequence",
     "set_by_tag",
     "set_of",
@@ -322,6 +340,10 @@ __all__ = [
     "terminal_type_attribute",
     "time",
     "tlv",
+    "tn_auth_list",
+    "tn_one",
+    "tn_range",
+    "tn_spc",
     "unformatted_postal_address_attribute",
     "unsigned_certificate",
     "unsigned_issuer",
